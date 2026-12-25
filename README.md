@@ -10,6 +10,26 @@ On our earlier Flash-Next build, **16 independent requests each read 252,000 tok
 
 > **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/9b379fcdd5d91b0933b4d4bcacc3db29873b0919), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. The GPU numbers below come from the earlier builds that motivated these ports. The combined 2.13 code still needs a four-card validation run. Build the engine and its plugins together.
 
+## Single request and concurrent throughput
+
+Four R9700s, earlier builds. **1×** is one request. **Clients** is the largest group we measured together for that profile and input length. Prefill and decode are in **tokens/s**. TTFT is time to first token. The last column shows how long the slowest client waited.
+
+| Model | Input | 1× prefill | 1× decode | TTFT | Clients | Total prefill | Total decode | Last TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flash-Next | 8k | 6,962 | 189.5 | 1.18 s | **64** | 5,146 | **1,401.9** | 101.89 s |
+| Flash-Next | 252k | 6,452 | 163.1 | 39.06 s | **16** | 5,311 | **797.8** | 759.12 s |
+| NemoChonk mixed | 8k | 7,238 | 126.0 | 1.13 s | **8** | 5,830 | **549.4** | 11.24 s |
+| NemoChonk mixed | 252k | — | — | — | **8** | 5,486 | **327.8** | 367.50 s |
+| NemoChonk BF16 | 1k | — | — | — | **32** | 2,335 | **1,056.3** | 14.05 s |
+| Glimmer 30B | 8k | 3,491 | 79.2 | 2.35 s | — | — | — | — |
+| Glimmer 30B | 252k | 2,282 | 66.4 | 110.44 s | **2** | 4,674 | **124.8**† | 107.83 s |
+| DeepSeek Flash | 768 | 1,926 | 144.2 | 0.40 s | **16** | 1,575 | **695.1** | 7.80 s |
+| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | — | — | — | — |
+
+Input is rounded per request. A dash means we have no matching run. **Total prefill** divides all input tokens by the last TTFT, including queueing. **Total decode** counts output while all clients were generating together. † Glimmer used two TP2 replicas. Its 124.8 tok/s sums the two client rates because the sampler saw only one replica.
+
+Flash-Next used 32 slots for single requests and 64 for batches. NemoChonk split computation in the mixed runs and split index storage in the BF16 run. DeepSeek used short code prompts for the 16-client test. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Exact measurements](docs/tp4/throughput.csv)
+
 ## Before and after
 
 All measurements used four 32 GB R9700 cards. Each comparison holds the workload fixed **within that row**. “Last TTFT” means time to the first streamed reasoning or content token on the slower request. The input rates include waiting and any overlapping generation.

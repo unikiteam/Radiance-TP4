@@ -22,6 +22,24 @@ All trials used four AMD Radeon AI PRO R9700 cards with 32 GB each, exact peer t
 
 Most cells are single passes. These are engineering measurements on synthetic traffic. Draft acceptance, arrival order and run-to-run variation matter. A successful throughput test establishes neither model quality nor numerical equivalence.
 
+## Throughput table method
+
+The [README comparison](../../README.md#single-request-and-concurrent-throughput) draws on [14 historical runs](throughput.csv). Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each profile and prompt size we chose the largest group with observed simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
+
+- **Effective prefill** uses all input tokens divided by the last TTFT. This includes admission time and any overlapping generation. A larger batch can have lower effective prefill and higher total decode.
+- **Single-client decode** uses output tokens after the first divided by elapsed time from the first streamed reasoning or content token to completion. The CSV calls this `client`. On Flash-Next this gives 163.1 tok/s at 252k. Sampling only the steady decode phase of that same request gave 165.2 tok/s.
+- **Combined decode** uses samples in which all clients decoded together without prefill (`full_overlap`). The CSV includes the sampled duration. For Glimmer, the two client rates were 63.42 and 61.37 tok/s. Their sum (`sum_of_client_rates`) approximates combined throughput. We lack a joint device sample across both replicas.
+
+| Profile | Single request | Concurrent run |
+| --- | --- | --- |
+| Flash-Next | 32 slots, 12 contexts reserved, 1,024 output tokens | 64 slots, 16 contexts reserved. 1,024 output tokens at 8k, 10,000 at 252k. Both profiles used a shared 48 GiB host store. |
+| NemoChonk mixed | MTP2, distributed scoring, replicated index | Same configuration. Eight requests each generated 1,024 tokens. |
+| NemoChonk BF16 trunk | — | Sharded index, shared FP8 mirror. All 32 generated together for 13.69 s with 1,025 input tokens each. |
+| Glimmer 30B | One TP2 replica, 8,192-token batch ceiling, 256 output tokens | Two TP2 replicas, 2,048-token ceiling, 1,024 output tokens each. Both tests used three drafts. |
+| DeepSeek V4.1 Flash V1 | 1,536 output tokens for code and 512 at 252k | 16 code requests with 1,024 output tokens each. Both tests used the 32,768 checkpoint interval with a 2,048-token tail threshold, before the larger prefix-cache experiment. |
+
+The short tests range from 768 to 8,193 input tokens. Differences in input length, reasoning, output length and parallelism affect throughput. The figures describe individual serving configurations and should not be used to rank model quality.
+
 ## Qwen3.8 Flash-Next
 
 We started from [Code000-211's RadianceMemory](https://github.com/Code000-211/RadianceMemory) on Radiance 1.17. The model was the FP8/IQ4R MoE build. Both experiments used MTP3, graph replay, FP8 attention KV, 32 sequence slots, 2,048 batched tokens and a separate 16 GiB prefix cache. Prompts had distinct leading identifiers. The cache was reset before each case. Temperature was zero, thinking was off and generation continued for a fixed number of tokens.
