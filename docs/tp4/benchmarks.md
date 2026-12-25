@@ -24,7 +24,7 @@ Most cells are single passes. These are engineering measurements on synthetic tr
 
 ## Throughput table method
 
-The [README comparison](../../README.md#single-request-and-concurrent-throughput) draws on [14 historical runs](throughput.csv). Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each profile and prompt size we chose the largest group with observed simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
+The [README comparison](../../README.md#single-request-and-concurrent-throughput) draws on [22 measured runs](throughput.csv). Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each profile and prompt size we chose the largest group with observed simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
 
 - **Effective prefill** uses all input tokens divided by the last TTFT. This includes admission time and any overlapping generation. A larger batch can have lower effective prefill and higher total decode.
 - **Single-client decode** uses output tokens after the first divided by elapsed time from the first streamed reasoning or content token to completion. The CSV calls this `client`. On Flash-Next this gives 163.1 tok/s at 252k. Sampling only the steady decode phase of that same request gave 165.2 tok/s.
@@ -34,9 +34,9 @@ The [README comparison](../../README.md#single-request-and-concurrent-throughput
 | --- | --- | --- |
 | Flash-Next | 32 slots, 12 contexts reserved, 1,024 output tokens | 64 slots, 16 contexts reserved. 1,024 output tokens at 8k, 10,000 at 252k. Both profiles used a shared 48 GiB host store. |
 | NemoChonk mixed | MTP2, distributed scoring, replicated index | Same configuration. Eight requests each generated 1,024 tokens. |
-| NemoChonk BF16 trunk | — | Sharded index, shared FP8 mirror. All 32 generated together for 13.69 s with 1,025 input tokens each. |
+| NemoChonk BF16 trunk | Native trunk, 1,024 generated tokens at each input length | Sharded index, shared FP8 mirror. We repeated the 32-client test on a second four-card host for the [client sweep](#how-many-short-requests-should-run-together). The table uses the new single and concurrent measurements together. |
 | Glimmer 30B | One TP2 replica, 8,192-token batch ceiling, 256 output tokens | Two TP2 replicas, 2,048-token ceiling, 1,024 output tokens each. Both tests used three drafts. |
-| DeepSeek V4.1 Flash V1 | 1,536 output tokens for code and 512 at 252k | 16 code requests with 1,024 output tokens each. Both tests used the 32,768 checkpoint interval with a 2,048-token tail threshold, before the larger prefix-cache experiment. |
+| DeepSeek V4.1 Flash V1 | 1,536 output tokens for code, 1,024 at 8k and 512 at 252k | 1,024 output tokens per short request. Long runs allowed 8,192 output tokens each. The 768-token and single 252k rows predate the larger prefix-cache experiment. The 8k and concurrent 252k tests used 192 snapshots and 16 GiB of host prefix cache. |
 
 The short tests range from 768 to 8,193 input tokens. Differences in input length, reasoning, output length and parallelism affect throughput. The figures describe individual serving configurations and should not be used to rank model quality.
 
@@ -173,6 +173,78 @@ We varied the policy for saving shared system and tool prefixes, the number of s
 The last three columns sum individual first-token waits. The CSV names the five profiles Control, Shared, More snapshots, More host KV and Both in row order. The 56 returns comprised 30 tool follow-ups, 22 short returns after filling 108 sessions and four replays after filling one 252,001-token and five 224,000-token sessions. The full 179 include initial requests, fills and four intermediate touches. Each profile started fresh with no cache reset between phases.
 
 Saving shared prefixes alone raised reuse from 112,192 to 167,728 of 192,672 common tool tokens. Extra checkpoints preserved older short sessions. More host cache kept the long attention histories available. Together they reduced first-token wait by **78.3% on returning requests** and **22.6% across the whole sequence**. These percentages describe one pass of a deliberately cache-sensitive workload.
+
+## How many short requests should run together?
+
+**The best limit depends on the work that arrives.** For an interactive service, look at first-token wait and time to completion. For a batch queue, measure completed output over the entire run. The rate during simultaneous decode can tell a different story.
+
+The new short-prompt tests used simultaneous bursts with distinct synthetic inputs, temperature zero, 1,024 forced output tokens per request and no reused prompt tokens. One pass per cell. We checked the number of submitted and completed requests against the server counters and excluded a 24-client trial with two unrelated arrivals. Its replacement ran after we isolated the endpoint. Neither server restarted. The [run data](concurrency.csv) includes exact token counts, sampled overlap, preemptions and elapsed time.
+
+- **Clients** counts simultaneous arrivals. **Peak decoding** counts the most requests we observed generating together. Earlier requests can finish before later prompts reach their first token.
+- **Per client** is the median output rate after first token. **Combined decode** counts only intervals with every client generating and no intervening prefill. We require at least one sampled second of full overlap.
+- **End to end** is all output tokens divided by time from the first request starting to the final stream completing. All rates are in tokens/s. This measure includes queueing and prompt processing.
+- These tests varied demand on fixed servers. Changing the configured slot limit can also change memory allocation and kernel behavior. An admission target can be applied before the server. Proving which value of `max-num-seqs` works best requires replaying identical arrivals at different settings.
+
+### NemoChonk Nano, BF16 trunk with sharded index
+
+Four R9700s, Radiance 2.10.1, 32 slots, MTP2, MXFP4 experts, streamed FP8 KV, one host mirror, low reasoning. The benchmark counts generated reasoning tokens. We used the original synthetic records and verified their hashes. The earlier mixed-weight profile distributes compute with a replicated index and has separate measurements.
+
+#### 1,025 input tokens per request
+
+| Clients | Median TTFT | Last TTFT | Median completion | Per client | Peak decoding | Full overlap | Combined decode | End to end |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.21 s | 0.21 s | 9.9 s | 105.5 | 1 | — | — | 103.4 |
+| 4 | 0.83 s | 1.11 s | 13.9 s | 77.9 | 4 | 12.1 s | 308.1 | 285.7 |
+| 8 | 2.39 s | 3.12 s | 18.1 s | 64.8 | 8 | 12.6 s | 509.8 | 418.5 |
+| 16 | 3.53 s | 5.78 s | 24.8 s | 49.5 | 16 | 14.1 s | 796.7 | 627.2 |
+| 24 | 7.57 s | 11.79 s | 34.5 s | 38.5 | 24 | 13.1 s | 986.3 | 684.7 |
+| 32 | 11.10 s | 20.40 s | 44.7 s | 31.9 | 32 | 9.6 s | 1,106.6 | 689.6 |
+
+At 16 clients the batch produced 627 tokens/s end to end. Moving from 24 to 32 clients bought only 0.7% more throughput while median completion rose from 34.5 to 44.7 seconds. For this workload 16 clients favor responsiveness and 24 capture almost all observed throughput.
+
+#### About 8,192 input tokens per request
+
+| Clients | Median TTFT | Last TTFT | Median completion | Per client | Peak decoding | Full overlap | Combined decode | End to end |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.44 s | 1.44 s | 11.4 s | 102.6 | 1 | — | — | 89.7 |
+| 4 | 11.22 s | 15.42 s | 26.6 s | 66.5 | 4 | 7.1 s | 263.9 | 138.7 |
+| 8 | 17.46 s | 18.78 s | 34.4 s | 59.4 | 8 | 11.1 s | 467.0 | 228.9 |
+| 16 | 30.37 s | 41.51 s | 54.9 s | 41.9 | 15 | — | — | 268.5 |
+| 32 | 77.60 s | 129.60 s | 109.0 s | 35.8 | 11 | — | — | 223.1 |
+
+Of the tested batches, 16 arrivals gave the highest end-to-end rate. Only 15 were decoding together at the peak. With 32 arrivals that peak fell to 11, and median TTFT rose from 30.4 to 77.6 seconds. Eight clients kept median TTFT under 18 seconds and delivered 85% of the best observed end-to-end rate.
+
+Two separate long requests each read 252,001 tokens and generated 1,024. Full overlap lasted 19.14 seconds at 88.9 tok/s combined with a last TTFT of 185.28 seconds. These were fixed-length tests, distinct from the earlier marker lookups.
+
+### DeepSeek V4.1 Flash V1, 8k input tokens per request
+
+Four R9700s, Radiance 2.11, 16 slots and 16 draft lanes, 32,768-token checkpoint interval, 192 snapshots, 16 GiB prefix cache. Thinking was disabled for the engineering prompts. The code and reasoning results in the earlier tests use different workloads.
+
+| Clients | Median TTFT | Last TTFT | Median completion | Per client | Peak decoding | Full overlap | Combined decode | End to end |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.68 s | 1.68 s | 11.9 s | 100.4 | 1 | — | — | 86.3 |
+| 2 | 4.25 s | 4.29 s | 18.0 s | 74.3 | 2 | 13.1 s | 149.5 | 111.3 |
+| 4 | 9.88 s | 13.52 s | 27.5 s | 58.1 | 4 | 10.6 s | 234.1 | 140.2 |
+| 8 | 27.23 s | 27.75 s | 48.4 s | 45.1 | 8 | 2.0 s | 332.7 | 162.6 |
+| 12 | 21.47 s | 33.74 s | 60.8 s | 28.4 | 12 | 20.7 s | 373.6 | 190.7 |
+| 16 | 26.43 s | 50.15 s | 73.0 s | 24.1 | 16 | 13.1 s | 469.4 | 204.2 |
+
+Sixteen clients delivered the highest end-to-end rate we measured. Twelve clients achieved 93% of that rate, with the slowest client’s TTFT falling from 50.15 to 33.74 seconds and median completion from 73.0 to 60.8 seconds. Keep 16 server slots and 16 draft lanes for a throughput-oriented service. For lower latency, try admitting 8–12 active clients and measure queue time too. A single burst per setting cannot distinguish small differences from run variation.
+
+### DeepSeek V4.1 Flash V1, 252k input tokens per request
+
+We sent independent prompts to the same 16-slot server. Each request generated 8,192 tokens so that early requests could keep decoding while other prompts were processed. The single-request reference in the README used 512 output tokens, the same checkpoint interval and a smaller prefix cache. These are separate workloads.
+
+| Arrivals | First TTFT | Last TTFT | Effective prefill | Peak decoders | Full overlap | Combined decode | End to end |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 65.85 s | 157.03 s | 3,210 | 2 | 38.3 s | 179.5 | 70.5 |
+
+The 252k pair overlapped for 38.3 seconds. The first client began receiving output after 65.85 seconds. When the second client reached its first token at 157.03 seconds, the first client had already generated about 4,800 tokens. A short generation limit can hide overlap even when both requests fit in memory.
+
+### Flash-Next and Glimmer
+
+- **Flash-Next** has a matched server-setting comparison. At 64 simultaneous 8,192-token inputs with 1,024 output tokens each, 32 → 64 slots improved end-to-end output from 451.4 to 475.2 tok/s. Median TTFT fell from 57.5 to 48.0 s, but median client decode fell from 16.2 to 12.3 tok/s. In the [mixed workload](#sharing-the-host-copy), short requests took much longer at 64 slots. Use 32 for mixed interactive traffic and consider 64 for dedicated short batches.
+- **Glimmer** used eight slots per TP2 replica. Only two long clients were measured through the pool. The existing evidence supports the topology for that pair. The best slot count for shorter prompts remains open.
 
 ## Repeating the comparisons on 2.13
 

@@ -6,10 +6,18 @@ Qwen3.8 Flash-Next,Shared 48 GiB / 64 slots,16,4032000,10000,759.116383,5311.438
 NemoChonk Nano,Mixed / distributed MTP2,1,8193,1024,1.132002,7237.6217,125.9639,client,
 NemoChonk Nano,Mixed / distributed MTP2,8,65544,1024,11.243156,5829.6798,549.4424,full_overlap,10.6308
 NemoChonk Nano,Mixed / distributed MTP2,8,2016009,1024,367.496225,5485.7951,327.7913,full_overlap,8.6
-NemoChonk Nano,BF16 trunk / sharded index / shared mirror,32,32800,1024,14.049634,2334.5805,1056.2846,full_overlap,13.6885
 Muse Glimmer 1.5 30B,TP2 / 3 drafts,1,8193,256,2.346795,3491.1445,79.2349,client,
 Muse Glimmer 1.5 30B,TP2 / 3 drafts,1,252001,256,110.440224,2281.7864,66.3656,client,
 Muse Glimmer 1.5 30B,2xTP2 / 3 drafts,2,504003,1024,107.82629,4674.2126,124.7941,sum_of_client_rates,
 DeepSeek V4.1 Flash V1,32768 interval / 2048 tail,1,768,1536,0.398797,1925.7907,144.2245,client,
 DeepSeek V4.1 Flash V1,32768 interval / 2048 tail,16,12288,1024,7.802166,1574.9473,695.0907,full_overlap,17.6682
 DeepSeek V4.1 Flash V1,32768 interval / 2048 tail,1,252001,512,50.089911,5030.9732,70.1575,client,
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,1025,1024,0.210893,4860.2854,105.5216,client,
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,32,32800,1024,20.397099,1608.0718,1106.6309,full_overlap,9.5949
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,8193,1024,1.437083,5701.1329,102.5661,client,
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,8,65544,1024,18.784062,3489.341,466.9922,full_overlap,11.0923
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,252001,1024,83.432256,3020.4265,52.5478,client,
+NemoChonk Nano,BF16 trunk / sharded index / shared mirror,2,504002,1024,185.276905,2720.2635,88.9059,full_overlap,19.1438
+DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,1,8192,1024,1.679062,4878.9151,100.4243,client,
+DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,16,131076,1024,50.145005,2613.9393,469.385,full_overlap,13.1086
+DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,2,504000,8192,157.026252,3209.6544,179.4669,full_overlap,38.3023

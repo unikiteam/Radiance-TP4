@@ -12,7 +12,7 @@ On our earlier Flash-Next build, **16 independent requests each read 252,000 tok
 
 ## Single request and concurrent throughput
 
-Four R9700s, earlier builds. **1×** is one request. **Clients** is the largest group we measured together for that profile and input length. Prefill and decode are in **tokens/s**. TTFT is time to first token. The last column shows how long the slowest client waited.
+Four R9700s, earlier builds. **1×** is one request. **Clients** is the largest tested batch for which we measured everyone decoding together at that input length, with one exception marked †. Prefill and decode are in **tokens/s**. TTFT is time to first token. The last column shows how long the slowest client waited.
 
 | Model | Input | 1× prefill | 1× decode | TTFT | Clients | Total prefill | Total decode | Last TTFT |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -20,15 +20,20 @@ Four R9700s, earlier builds. **1×** is one request. **Clients** is the largest 
 | Flash-Next | 252k | 6,452 | 163.1 | 39.06 s | **16** | 5,311 | **797.8** | 759.12 s |
 | NemoChonk mixed | 8k | 7,238 | 126.0 | 1.13 s | **8** | 5,830 | **549.4** | 11.24 s |
 | NemoChonk mixed | 252k | — | — | — | **8** | 5,486 | **327.8** | 367.50 s |
-| NemoChonk BF16 | 1k | — | — | — | **32** | 2,335 | **1,056.3** | 14.05 s |
+| NemoChonk BF16 | 1k | 4,860 | 105.5 | 0.21 s | **32** | 1,608 | **1,106.6** | 20.40 s |
+| NemoChonk BF16 | 8k | 5,701 | 102.6 | 1.44 s | **8** | 3,489 | **467.0** | 18.78 s |
+| NemoChonk BF16 | 252k | 3,020 | 52.5 | 83.43 s | **2** | 2,720 | **88.9** | 185.28 s |
 | Glimmer 30B | 8k | 3,491 | 79.2 | 2.35 s | — | — | — | — |
 | Glimmer 30B | 252k | 2,282 | 66.4 | 110.44 s | **2** | 4,674 | **124.8**† | 107.83 s |
 | DeepSeek Flash | 768 | 1,926 | 144.2 | 0.40 s | **16** | 1,575 | **695.1** | 7.80 s |
-| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | — | — | — | — |
+| DeepSeek Flash | 8k | 4,879 | 100.4 | 1.68 s | **16** | 2,614 | **469.4** | 50.15 s |
+| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | **2** | 3,210 | **179.5** | 157.03 s |
 
 Input is rounded per request. A dash means we have no matching run. **Total prefill** divides all input tokens by the last TTFT, including queueing. **Total decode** counts output while all clients were generating together. † Glimmer used two TP2 replicas. Its 124.8 tok/s sums the two client rates because the sampler saw only one replica.
 
-Flash-Next used 32 slots for single requests and 64 for batches. NemoChonk split computation in the mixed runs and split index storage in the BF16 run. DeepSeek used short code prompts for the 16-client test. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Exact measurements](docs/tp4/throughput.csv)
+**Doubling the batch size slowed NemoChonk down.** With 8k prompts on NemoChonk BF16, 16 arrivals delivered 268 output tokens/s end to end. At 32 arrivals that fell to 223. The table shows eight because that was the largest batch in which every request decoded together. [See the client sweeps](docs/tp4/benchmarks.md#how-many-short-requests-should-run-together) for the larger bursts and latency tradeoffs.
+
+Flash-Next used 32 slots for single requests and 64 for batches. NemoChonk split computation in the mixed runs and split index storage in the BF16 runs. DeepSeek used code prompts at 768 tokens and synthetic engineering records at 8k and 252k. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Exact measurements](docs/tp4/throughput.csv)
 
 ## Before and after
 
@@ -57,7 +62,7 @@ Radiance 2.13 already budgets for index groups that must stay on the GPU. We ada
 
 Profiling the original long-prompt pair showed sparse scoring and selection consuming most of the GPU operator time near 252k. Grouping query rows by sequence let them share key loads and took the original BF16 retrieval pair from 2,075 to 4,166 input tok/s. We then reduced the work needed for exact top-k and divided scoring and candidate selection across GPUs. The Q8 pair reached 68.1 tok/s per request after the selector change and 97.4 after distribution.
 
-The port reuses 2.13's optimized scoring and exact selection kernels. With `RAD_NEMO_DISTRIBUTED=1`, eligible long prefills split query rows across ranks while decode splits the range of keys. Each rank keeps its own index. The capacity path distributes index keys by token position and lets four ranks share one FP8 host mirror. The earlier BF16-trunk run allocated **8.39M KV tokens** and verified 32 simultaneous short decoders plus two 252k lookups. We did not fill 32 full contexts. In that run the extra capacity increased long-prompt latency.
+The port reuses 2.13's optimized scoring and exact selection kernels. With `RAD_NEMO_DISTRIBUTED=1`, eligible long prefills split query rows across ranks while decode splits the range of keys. Each rank keeps its own index. The capacity path distributes index keys by token position and lets four ranks share one FP8 host mirror. The earlier BF16-trunk run allocated **8.39M KV tokens** and verified 32 simultaneous short decoders plus two 252k lookups. A separate pair of 252k prompts with 1,024 forced output tokens each reached 88.9 combined decode tokens/s. We did not fill 32 full contexts. In that run the extra capacity increased long-prompt latency.
 
 ### Glimmer · choose the right parallelism
 
