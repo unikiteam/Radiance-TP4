@@ -238,8 +238,15 @@ We sent independent prompts to the same 16-slot server. Each request generated 8
 | Arrivals | First TTFT | Last TTFT | Effective prefill | Peak decoders | Full overlap | Combined decode | End to end |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 2 | 65.85 s | 157.03 s | 3,210 | 2 | 38.3 s | 179.5 | 70.5 |
+| 16 | 209.66 s | 2422.58 s | 1,664 | 4 | — | — | 50.9 |
 
 The 252k pair overlapped for 38.3 seconds. The first client began receiving output after 65.85 seconds. When the second client reached its first token at 157.03 seconds, the first client had already generated about 4,800 tokens. A short generation limit can hide overlap even when both requests fit in memory.
+
+**All 16 requests finished, with a peak of four simultaneous decoders.** The server admitted the full batch, processed 4,032,003 input tokens and generated 131,072 output tokens in 42 min 56 s. First-token waits ranged from 3 min 30 s to 40 min 23 s, with a median of 24 min 46 s. None of the requests reused cached input, and we saw no preemption or swap activity.
+
+Both the client timestamps and the half-second scheduler samples showed the same peak. After the last prompt finished, the final four requests generated 5,785 tokens in 36.28 seconds of shared decode, or **159.4 tok/s combined**. This was an interval within the 16-request burst. The whole batch delivered **50.9 tok/s** end to end. The pair delivered **70.5 tok/s** end to end with the same per-request output budget.
+
+Peak active computed tokens reached 1,248,702, about 30% of the 4,194,362-token allocation. Early requests finished while later prompts were still processing. The test did not fill the cache with 16 complete histories or establish a four-request memory limit. For independent cold 252k workloads, start with two concurrent requests and measure queue time separately before raising the limit. The short-prompt service can keep its 16 slots.
 
 ### Flash-Next and Glimmer
 

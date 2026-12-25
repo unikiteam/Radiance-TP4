@@ -33,6 +33,8 @@ Input is rounded per request. A dash means we have no matching run. **Total pref
 
 **Doubling the batch size slowed NemoChonk down.** With 8k prompts on NemoChonk BF16, 16 arrivals delivered 268 output tokens/s end to end. At 32 arrivals that fell to 223. The table shows eight because that was the largest batch in which every request decoded together. [See the client sweeps](docs/tp4/benchmarks.md#how-many-short-requests-should-run-together) for the larger bursts and latency tradeoffs.
 
+**DeepSeek at 252k.** All 16 requests finished, but at most four decoded together. Those four generated 159.4 tokens/s combined for 36.3 seconds. The table shows the two-client run because both clients overlapped. [Full 16-request results](docs/tp4/benchmarks.md#deepseek-v41-flash-v1-252k-input-tokens-per-request)
+
 Flash-Next used 32 slots for single requests and 64 for batches. NemoChonk split computation in the mixed runs and split index storage in the BF16 runs. DeepSeek used code prompts at 768 tokens and synthetic engineering records at 8k and 252k. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Exact measurements](docs/tp4/throughput.csv)
 
 ## Before and after
