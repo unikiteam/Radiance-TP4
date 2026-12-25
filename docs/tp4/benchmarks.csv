@@ -1,0 +1,317 @@
+model,experiment,profile,workload,metric,unit,value
+Qwen3.8 Flash-Next,dense-reservation,Original Radiance,12 x 252000 + 10000,peak_decoders,requests,5
+Qwen3.8 Flash-Next,dense-reservation,Original Radiance,12 x 252000 + 10000,peak_active,tokens,1671921
+Qwen3.8 Flash-Next,dense-reservation,Original Radiance,12 x 252000 + 10000,preemptions,events,1
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,peak_decoders,requests,12
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,peak_active,tokens,3117196
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,max_ttft,s,559.2974
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,median_ttft,s,286.5551
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,batch,s,669.1257
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,effective_input,tok/s,5406.7837
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,decode_overlap,s,71.0357
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,decode_all,tok/s,958.9407
+Qwen3.8 Flash-Next,dense-reservation,Reserve 12,12 x 252000 + 10000,decode_each,tok/s,79.9117
+Qwen3.8 Flash-Next,dense-reservation,Residency off,12 x 252000 + 10000,peak_decoders,requests,6
+Qwen3.8 Flash-Next,dense-reservation,Residency off,12 x 252000 + 10000,peak_active,tokens,1663308
+Qwen3.8 Flash-Next,dense-reservation,Residency off,12 x 252000 + 10000,preemptions,events,2
+Qwen3.8 Flash-Next,dense-reservation,Balanced,12 x 252000 + 10000,peak_decoders,requests,5
+Qwen3.8 Flash-Next,dense-reservation,Balanced,12 x 252000 + 10000,peak_active,tokens,1430152
+Qwen3.8 Flash-Next,dense-reservation,Balanced,12 x 252000 + 10000,preemptions,events,2
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,peak_decoders,requests,12
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,peak_active,tokens,3110619
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,max_ttft,s,555.7968
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,median_ttft,s,285.9269
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,batch,s,672.9719
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,effective_input,tok/s,5440.8372
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,decode_overlap,s,68.4437
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,decode_all,tok/s,905.9119
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,12 x 252000 + 10000,decode_each,tok/s,75.4927
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,peak_decoders,requests,1
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,peak_active,tokens,252976
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,max_ttft,s,39.0752
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,median_ttft,s,39.0752
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,batch,s,45.3435
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,effective_input,tok/s,6449.1031
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,engine_prefill,tok/s,6463.0435
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,decode_overlap,s,5.6418
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,decode_all,tok/s,165.9044
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 12,1 x 252000 + 1024,decode_each,tok/s,165.9044
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,peak_decoders,requests,12
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,peak_active,tokens,3112571
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,max_ttft,s,560.1818
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,median_ttft,s,287.2535
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,batch,s,668.7029
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,effective_input,tok/s,5398.2474
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,decode_overlap,s,65.3512
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,decode_all,tok/s,971.1982
+Qwen3.8 Flash-Next,replica-sharing,Shared 24 GiB / reserve 12,12 x 252000 + 10000,decode_each,tok/s,80.9332
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,peak_decoders,requests,12
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,peak_active,tokens,3108044
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,max_ttft,s,557.3163
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,median_ttft,s,285.2743
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,batch,s,684.1562
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,effective_input,tok/s,5426.0035
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,decode_overlap,s,73.5945
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,decode_all,tok/s,806.3918
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,12 x 252000 + 10000,decode_each,tok/s,67.1993
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,peak_decoders,requests,1
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,peak_active,tokens,252976
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,max_ttft,s,39.0569
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,median_ttft,s,39.0569
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,batch,s,45.3361
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,effective_input,tok/s,6452.1327
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,engine_prefill,tok/s,6463.9913
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,decode_overlap,s,5.6408
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,decode_all,tok/s,165.2239
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 12,1 x 252000 + 1024,decode_each,tok/s,165.2239
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 16,16 x 252000 + 10000,peak_decoders,requests,13
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 16,16 x 252000 + 10000,peak_active,tokens,3399122
+Qwen3.8 Flash-Next,replica-sharing,Private 48 GiB / reserve 16,16 x 252000 + 10000,preemptions,events,2
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,peak_decoders,requests,16
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,peak_active,tokens,4134342
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,max_ttft,s,762.6206
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,median_ttft,s,382.7082
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,batch,s,915.821
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,effective_input,tok/s,5287.0324
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,decode_overlap,s,71.571
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,decode_all,tok/s,798.4661
+Qwen3.8 Flash-Next,replica-sharing,Shared 48 GiB / reserve 16,16 x 252000 + 10000,decode_each,tok/s,49.9041
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,peak_decoders,requests,32
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,peak_active,tokens,2077792
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,short_median_ttft,s,41.7089
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,short_median_completion,s,112.6345
+Qwen3.8 Flash-Next,slots,32 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,batch,s,600.617
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,peak_decoders,requests,32
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,peak_active,tokens,287749
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,max_ttft,s,120.2245
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,median_ttft,s,57.4932
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,batch,s,145.1886
+Qwen3.8 Flash-Next,slots,32 slots,64 x 8192 + 1024,effective_input,tok/s,4360.9094
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,peak_decoders,requests,16
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,peak_active,tokens,4131444
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,preemptions,events,0
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,max_ttft,s,759.1164
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,median_ttft,s,380.8976
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,batch,s,910.6256
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,effective_input,tok/s,5311.4385
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,decode_overlap,s,65.9401
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,decode_all,tok/s,797.8152
+Qwen3.8 Flash-Next,slots,64 slots,16 x 252000 + 10000,decode_each,tok/s,49.8635
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,peak_decoders,requests,57
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,peak_active,tokens,2081664
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,short_median_ttft,s,41.4404
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,short_median_completion,s,216.3324
+Qwen3.8 Flash-Next,slots,64 slots,8 x 252000 + 10000 and 56 x 8192 + 1024,batch,s,594.1988
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,peak_decoders,requests,64
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,peak_active,tokens,565744
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,preemptions,events,0
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,max_ttft,s,101.8874
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,median_ttft,s,47.9953
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,batch,s,137.9095
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,effective_input,tok/s,5145.7576
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_overlap,s,14.4486
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_all,tok/s,1401.9391
+Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_each,tok/s,21.9053
+NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,effective_input,tok/s,4144.1161
+NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,max_ttft,s,121.6187
+NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,decode_each,tok/s,59.9843
+NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,decode_overlap,s,13.6536
+NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,selection,Q8 / Selector,2 x 252001 + 1024,effective_input,tok/s,4631.0159
+NemoChonk Nano,selection,Q8 / Selector,2 x 252001 + 1024,max_ttft,s,108.8318
+NemoChonk Nano,selection,Q8 / Selector,2 x 252001 + 1024,decode_each,tok/s,68.1118
+NemoChonk Nano,selection,Q8 / Selector,2 x 252001 + 1024,decode_overlap,s,13.1475
+NemoChonk Nano,selection,Q8 / Selector,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,selection,Q8 / Distributed,2 x 252001 + 1024,effective_input,tok/s,5791.2783
+NemoChonk Nano,selection,Q8 / Distributed,2 x 252001 + 1024,max_ttft,s,87.0278
+NemoChonk Nano,selection,Q8 / Distributed,2 x 252001 + 1024,decode_each,tok/s,97.3782
+NemoChonk Nano,selection,Q8 / Distributed,2 x 252001 + 1024,decode_overlap,s,9.0985
+NemoChonk Nano,selection,Q8 / Distributed,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,selection,Mixed / Baseline,2 x 252001 + 1024,effective_input,tok/s,4159.6465
+NemoChonk Nano,selection,Mixed / Baseline,2 x 252001 + 1024,max_ttft,s,121.1646
+NemoChonk Nano,selection,Mixed / Baseline,2 x 252001 + 1024,decode_each,tok/s,64.0439
+NemoChonk Nano,selection,Mixed / Baseline,2 x 252001 + 1024,decode_overlap,s,12.6398
+NemoChonk Nano,selection,Mixed / Baseline,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,selection,Mixed / Selector,2 x 252001 + 1024,effective_input,tok/s,4643.8003
+NemoChonk Nano,selection,Mixed / Selector,2 x 252001 + 1024,max_ttft,s,108.5322
+NemoChonk Nano,selection,Mixed / Selector,2 x 252001 + 1024,decode_each,tok/s,63.6052
+NemoChonk Nano,selection,Mixed / Selector,2 x 252001 + 1024,decode_overlap,s,14.1577
+NemoChonk Nano,selection,Mixed / Selector,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,selection,Mixed / Distributed,2 x 252001 + 1024,effective_input,tok/s,6061.5183
+NemoChonk Nano,selection,Mixed / Distributed,2 x 252001 + 1024,max_ttft,s,83.1478
+NemoChonk Nano,selection,Mixed / Distributed,2 x 252001 + 1024,decode_each,tok/s,115.7023
+NemoChonk Nano,selection,Mixed / Distributed,2 x 252001 + 1024,decode_overlap,s,7.5841
+NemoChonk Nano,selection,Mixed / Distributed,2 x 252001 + 1024,preemptions,events,0
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,effective_input,tok/s,5712.2147
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,max_ttft,s,88.2323
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,decode_each,tok/s,91.7673
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,decode_overlap,s,10.1125
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,peak_decoders,requests,2
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,peak_active,tokens,505975
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,2 requests totaling 504002 + 1024 each,preemptions,events,0
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,effective_input,tok/s,5299.549
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,max_ttft,s,190.2056
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,decode_overlap,s,0
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,peak_decoders,requests,2
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,peak_active,tokens,555590
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,4 requests totaling 1008004 + 1024 each,preemptions,events,0
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,effective_input,tok/s,5485.7951
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,max_ttft,s,367.4962
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,decode_each,tok/s,40.9739
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,decode_overlap,s,8.6
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,peak_decoders,requests,8
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,peak_active,tokens,2020052
+NemoChonk Nano,long-concurrency,Mixed / Distributed MTP2,8 requests totaling 2016009 + 1024 each,preemptions,events,0
+NemoChonk Nano,capacity,8 private,2 x 252001 retrieval,planned_kv,tokens,2097152
+NemoChonk Nano,capacity,8 private,2 x 252001 retrieval,max_ttft,s,105.0658
+NemoChonk Nano,capacity,8 private,2 x 252001 retrieval,correct_retrieval,requests,2
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,peak_decoders,requests,2
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,peak_active,tokens,18384
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,effective_input,tok/s,5840.0592
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,max_ttft,s,2.8058
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,decode_each,tok/s,86.3693
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,batch,s,14.4181
+NemoChonk Nano,capacity,8 private,2 x 8193 + 1024,preemptions,events,0
+NemoChonk Nano,capacity,8 sharded,2 x 252001 retrieval,planned_kv,tokens,2097152
+NemoChonk Nano,capacity,8 sharded,2 x 252001 retrieval,max_ttft,s,165.9353
+NemoChonk Nano,capacity,8 sharded,2 x 252001 retrieval,correct_retrieval,requests,2
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,peak_decoders,requests,2
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,peak_active,tokens,18315
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,effective_input,tok/s,5189.8653
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,max_ttft,s,3.1573
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,decode_each,tok/s,86.0691
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,batch,s,14.732
+NemoChonk Nano,capacity,8 sharded,2 x 8193 + 1024,preemptions,events,0
+NemoChonk Nano,capacity,32 shared + sharded,2 x 252001 retrieval,planned_kv,tokens,8388608
+NemoChonk Nano,capacity,32 shared + sharded,2 x 252001 retrieval,max_ttft,s,153.5033
+NemoChonk Nano,capacity,32 shared + sharded,2 x 252001 retrieval,correct_retrieval,requests,2
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,peak_decoders,requests,2
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,peak_active,tokens,18388
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,effective_input,tok/s,4923.2686
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,max_ttft,s,3.3283
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,decode_each,tok/s,89.9721
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,batch,s,14.4471
+NemoChonk Nano,capacity,32 shared + sharded,2 x 8193 + 1024,preemptions,events,0
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,peak_decoders,requests,32
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,peak_active,tokens,55599
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,effective_input,tok/s,2334.5805
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,max_ttft,s,14.0496
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,decode_each,tok/s,33.0089
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,batch,s,42.7519
+NemoChonk Nano,capacity,32 shared + sharded,32 x 1025 + 1024,preemptions,events,0
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,peak_decoders,requests,6
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,peak_active,tokens,354399
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,effective_input,tok/s,2041.8526
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,max_ttft,s,513.5572
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,batch,s,530.0374
+NemoChonk Nano,capacity,32 shared + sharded,32 x 32769 + 1024,preemptions,events,0
+Muse Glimmer 1.5 30B,topology,TP4 / 2048 / 15,2 requests totaling 504003 + 1024 each,effective_input,tok/s,3383.3045
+Muse Glimmer 1.5 30B,topology,TP4 / 2048 / 15,2 requests totaling 504003 + 1024 each,max_ttft,s,148.9677
+Muse Glimmer 1.5 30B,topology,TP4 / 2048 / 15,2 requests totaling 504003 + 1024 each,decode_client_1,tok/s,10.0455
+Muse Glimmer 1.5 30B,topology,TP4 / 2048 / 15,2 requests totaling 504003 + 1024 each,decode_client_2,tok/s,10.6517
+Muse Glimmer 1.5 30B,topology,TP4 / 8192 / 15,2 requests totaling 504003 + 1024 each,effective_input,tok/s,3637.4018
+Muse Glimmer 1.5 30B,topology,TP4 / 8192 / 15,2 requests totaling 504003 + 1024 each,max_ttft,s,138.5613
+Muse Glimmer 1.5 30B,topology,TP4 / 8192 / 15,2 requests totaling 504003 + 1024 each,decode_client_1,tok/s,10.0304
+Muse Glimmer 1.5 30B,topology,TP4 / 8192 / 15,2 requests totaling 504003 + 1024 each,decode_client_2,tok/s,10.6386
+Muse Glimmer 1.5 30B,topology,Separate TP2 / 2048 / 15,2 requests totaling 504003 + 1024 each,effective_input,tok/s,4707.4986
+Muse Glimmer 1.5 30B,topology,Separate TP2 / 2048 / 15,2 requests totaling 504003 + 1024 each,max_ttft,s,107.0639
+Muse Glimmer 1.5 30B,topology,Separate TP2 / 2048 / 15,2 requests totaling 504003 + 1024 each,decode_client_1,tok/s,10.9325
+Muse Glimmer 1.5 30B,topology,Separate TP2 / 2048 / 15,2 requests totaling 504003 + 1024 each,decode_client_2,tok/s,10.9517
+Muse Glimmer 1.5 30B,topology,Pooled TP2 / 2048 / 3,2 requests totaling 504003 + 1024 each,effective_input,tok/s,4674.2126
+Muse Glimmer 1.5 30B,topology,Pooled TP2 / 2048 / 3,2 requests totaling 504003 + 1024 each,max_ttft,s,107.8263
+Muse Glimmer 1.5 30B,topology,Pooled TP2 / 2048 / 3,2 requests totaling 504003 + 1024 each,decode_client_1,tok/s,63.4238
+Muse Glimmer 1.5 30B,topology,Pooled TP2 / 2048 / 3,2 requests totaling 504003 + 1024 each,decode_client_2,tok/s,61.3703
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 15,1 x 252001 + 256,effective_input,tok/s,2277.9335
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 15,1 x 252001 + 256,max_ttft,s,110.627
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 15,1 x 252001 + 256,decode_client_1,tok/s,12.4117
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,effective_input,tok/s,2281.7864
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,max_ttft,s,110.4402
+Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,decode_client_1,tok/s,66.3656
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,effective_input,tok/s,3420.8556
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,max_ttft,s,73.6661
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,decode_client_1,tok/s,68.6093
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 32768 + 128,effective_input,tok/s,4702.196
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 32768 + 128,max_ttft,s,6.9687
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 32768 + 128,decode_client_1,tok/s,88.7558
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 16000 + 1024,effective_input,tok/s,4463.3277
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 16000 + 1024,max_ttft,s,3.5848
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 16000 + 1024,decode_client_1,tok/s,103.5111
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,16 x 768 + 1024 code,decode_all,tok/s,699.0869
+DeepSeek V4.1 Flash V1,checkpoint-interval,8192,16 requests totaling 844 + 512 each reasoning,mean_decode_all,tok/s,403.0835
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 252001 + 512,effective_input,tok/s,4259.5164
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 252001 + 512,max_ttft,s,59.1619
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 252001 + 512,decode_client_1,tok/s,70.0338
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 32768 + 128,effective_input,tok/s,5259.3738
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 32768 + 128,max_ttft,s,6.2304
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 32768 + 128,decode_client_1,tok/s,83.6069
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 16000 + 1024,effective_input,tok/s,5001.7341
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 16000 + 1024,max_ttft,s,3.1989
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,1 x 16000 + 1024,decode_client_1,tok/s,103.1391
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,16 x 768 + 1024 code,decode_all,tok/s,705.7966
+DeepSeek V4.1 Flash V1,checkpoint-interval,16384 + tail,16 requests totaling 844 + 512 each reasoning,mean_decode_all,tok/s,401.7668
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 252001 + 512,effective_input,tok/s,5030.9732
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 252001 + 512,max_ttft,s,50.0899
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 252001 + 512,decode_client_1,tok/s,70.1575
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 32768 + 128,effective_input,tok/s,5849.1117
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 32768 + 128,max_ttft,s,5.6022
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 32768 + 128,decode_client_1,tok/s,84.2641
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 16000 + 1024,effective_input,tok/s,5107.3239
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 16000 + 1024,max_ttft,s,3.1328
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,1 x 16000 + 1024,decode_client_1,tok/s,103.5005
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,16 x 768 + 1024 code,decode_all,tok/s,695.0907
+DeepSeek V4.1 Flash V1,checkpoint-interval,32768 + tail,16 requests totaling 844 + 512 each reasoning,mean_decode_all,tok/s,406.3478
+DeepSeek V4.1 Flash V1,prefix-cache,Control,30 tool follow-ups,common,tokens,192672
+DeepSeek V4.1 Flash V1,prefix-cache,Control,30 tool follow-ups,reused_common,tokens,112192
+DeepSeek V4.1 Flash V1,prefix-cache,Control,30 tool follow-ups,common_reuse,pct,58.23
+DeepSeek V4.1 Flash V1,prefix-cache,Control,30 tool follow-ups,mean_ttft,s,1.2649
+DeepSeek V4.1 Flash V1,prefix-cache,Control,12 older sessions after 108 fills,cache_hit,requests,0
+DeepSeek V4.1 Flash V1,prefix-cache,Control,4 long replays,summed_ttft,s,84.9736
+DeepSeek V4.1 Flash V1,prefix-cache,Control,4 long replays,reused_common,tokens,513504
+DeepSeek V4.1 Flash V1,prefix-cache,Control,56 returns,summed_ttft,s,131.0421
+DeepSeek V4.1 Flash V1,prefix-cache,Control,179 total probes,summed_ttft,s,469.8173
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,30 tool follow-ups,common,tokens,192672
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,30 tool follow-ups,reused_common,tokens,167728
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,30 tool follow-ups,common_reuse,pct,87.05
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,30 tool follow-ups,mean_ttft,s,0.865
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,12 older sessions after 108 fills,cache_hit,requests,0
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,4 long replays,summed_ttft,s,85.6277
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,4 long replays,reused_common,tokens,513504
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,56 returns,summed_ttft,s,119.6716
+DeepSeek V4.1 Flash V1,prefix-cache,Shared,179 total probes,summed_ttft,s,463.204
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,30 tool follow-ups,common,tokens,192672
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,30 tool follow-ups,reused_common,tokens,167728
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,30 tool follow-ups,common_reuse,pct,87.05
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,30 tool follow-ups,mean_ttft,s,0.853
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,12 older sessions after 108 fills,cache_hit,requests,12
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,4 long replays,summed_ttft,s,60.5664
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,4 long replays,reused_common,tokens,644576
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,56 returns,summed_ttft,s,86.9837
+DeepSeek V4.1 Flash V1,prefix-cache,More snapshots,179 total probes,summed_ttft,s,423.0972
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,30 tool follow-ups,common,tokens,192672
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,30 tool follow-ups,reused_common,tokens,167728
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,30 tool follow-ups,common_reuse,pct,87.05
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,30 tool follow-ups,mean_ttft,s,0.8529
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,12 older sessions after 108 fills,cache_hit,requests,0
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,4 long replays,summed_ttft,s,2.1337
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,4 long replays,reused_common,tokens,923936
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,56 returns,summed_ttft,s,35.6884
+DeepSeek V4.1 Flash V1,prefix-cache,More host KV,179 total probes,summed_ttft,s,371.255
+DeepSeek V4.1 Flash V1,prefix-cache,Both,30 tool follow-ups,common,tokens,192672
+DeepSeek V4.1 Flash V1,prefix-cache,Both,30 tool follow-ups,reused_common,tokens,167728
+DeepSeek V4.1 Flash V1,prefix-cache,Both,30 tool follow-ups,common_reuse,pct,87.05
+DeepSeek V4.1 Flash V1,prefix-cache,Both,30 tool follow-ups,mean_ttft,s,0.8484
+DeepSeek V4.1 Flash V1,prefix-cache,Both,12 older sessions after 108 fills,cache_hit,requests,12
+DeepSeek V4.1 Flash V1,prefix-cache,Both,4 long replays,summed_ttft,s,2.1813
+DeepSeek V4.1 Flash V1,prefix-cache,Both,4 long replays,reused_common,tokens,923936
+DeepSeek V4.1 Flash V1,prefix-cache,Both,56 returns,summed_ttft,s,28.4639
+DeepSeek V4.1 Flash V1,prefix-cache,Both,179 total probes,summed_ttft,s,363.4638

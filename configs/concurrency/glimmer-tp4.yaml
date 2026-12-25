@@ -1,0 +1,23 @@
+# Glimmer control, one model spanning all four GPUs and 15 draft tokens.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 512
+models:
+  glimmer:
+    model: /models/Muse-Glimmer-1.5-30B-IQ8R.rad
+    tp: 4
+    tp-wire: exact
+    p2p: "on"
+    placement: all_vram
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 15
+    reasoning-effort: medium
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64

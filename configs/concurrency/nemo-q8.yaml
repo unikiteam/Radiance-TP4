@@ -1,0 +1,26 @@
+# TP4-compatible 128-column GDP output groups. Compare RAD_NEMO_INDEX_SHARD=0 and 1.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 512
+models:
+  nemo-nano:
+    model: /models/nemochonk-nano-iq8r-head-tp4.rad
+    tp: 4
+    tp-wire: exact
+    p2p: "on"
+    placement: all_vram
+    vision-tower-placement: ram
+    kv-cache-dtype: fp8
+    max-num-seqs: 8
+    max-model-len: 262144
+    max-num-batched-tokens: 2048
+    num-speculative-tokens: 2
+    reasoning-effort: high
+    reasoning-effort-map:
+      medium: high
+      xhigh: max
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005

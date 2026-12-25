@@ -1,0 +1,34 @@
+# Experimental 2.13 streaming profile. Enable RADIANCE_TP4_SHARED_KV=1.
+# The historical 1.17 results used a different KV format and allocation policy.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-headroom-mib: 256
+  host-mib: 169984
+models:
+  flash-next:
+    model: /models/qwen3.8-next-flash-fp8-iq4r-moe.rad
+    preload: true
+    tp: 4
+    tp-wire: exact
+    p2p: "on"
+    placement: all_vram
+    vision-tower-placement: ram
+    ngram-placement: ram
+    kv-cache-dtype: i8
+    state-cache-dtype: f16
+    kv-resident: 49152
+    kv-host-tokens: 4194304
+    max-model-len: 262144
+    max-num-seqs: 64
+    max-queued-requests: 1024
+    max-num-batched-tokens: 2048
+    num-speculative-tokens: 3
+    checkpoint-slots: 192
+    checkpoint-interval: 2048
+    prefix-cache-mib: 16384
+    prefix-cache-ttl: 0
+    prefill-interleave: 0
+    busy-prefill-chunk: 2048

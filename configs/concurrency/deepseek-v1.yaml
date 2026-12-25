@@ -1,0 +1,51 @@
+# DeepSeek V4.1 Flash V1, 256 GiB host RAM. See docs/tp4/profiles.md for the scheduler switches.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 32256
+  host-mib: 233472
+models:
+  deepseek-flash:
+    preload: true
+    model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    override-chat-template: /models/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    p2p: "on"
+    max-queued-requests: 1024
+    placement: expert_tiered
+    prefill-staging: "off"
+    place-shadow-slots: 8
+    place-turnover-floor: 8
+    draft-expert-placement: auto
+    embedding-placement: ram
+    vision-tower-placement: ram
+    ngram-placement: ram
+    host-pool-mib: 81920
+    weights-disk-tier: false
+    expert-profile: /models/ds41-1214-live-expert-profile-43l.json
+    expert-pin-top: 0.0245
+    max-model-len: 262144
+    max-num-seqs: 16
+    max-num-batched-tokens: 4096
+    busy-prefill-chunk: 4096
+    checkpoint-interval: 32768
+    checkpoint-draft-window: true
+    checkpoint-slots: 192
+    prefix-cache-mib: 16384
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0
+    draft-depth-min: 3
+    draft-depth-max: 3
+    draft-max-lanes: 16
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
