@@ -1,4 +1,4 @@
-# TP4-compatible 128-column GDP output groups. Compare RAD_NEMO_INDEX_SHARD=0 and 1.
+# TP4-compatible 128-column GDP output groups. Compare RAD_NEMO_DISTRIBUTED=0 and 1.
 server:
   host: 127.0.0.1
   port: 8000

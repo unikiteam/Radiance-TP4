@@ -1,0 +1,101 @@
+# Running the TP4 concurrency profiles
+
+These are **experimental 2.13 starting points**. The [historical comparisons](benchmarks.md) identify where the implementation, model files or precision changed. Validate the server with short requests and known answers before filling a large cache.
+
+## Set up
+
+Build this checkout [from source](../../README.md#try-it-locally). Run the examples from the repository root with `RADIANCE_HOME=$PWD/build/radiance_home` exported. Mount or edit the `/models/` paths in the YAMLs. Choose one server at a time. They all listen on `127.0.0.1:8000`. Set the environment variables on the **server** before model loading. Omit them for the control. Use freshly built matching plugins for both runs.
+
+| YAML | API model | Cards | Slots | First experiment |
+| --- | --- | --- | ---: | --- |
+| [flash-next](../../configs/concurrency/flash-next.yaml) | `flash-next` | TP4 | 64 | Shared host mirror on vs off |
+| [nemo-q8](../../configs/concurrency/nemo-q8.yaml) | `nemo-nano` | TP4 | 8 | Distributed scoring with a replicated index |
+| [nemo-capacity](../../configs/concurrency/nemo-capacity.yaml) | `nemo-nano` | TP4 | 32 | Shared core and sharded index |
+| [glimmer-tp4](../../configs/concurrency/glimmer-tp4.yaml) | `glimmer` | TP4 | 8 | DFlash2 with 15 drafts |
+| [glimmer-pool](../../configs/concurrency/glimmer-pool.yaml) | `glimmer` | 2 × TP2 | 8 each | DFlash2 with 3 drafts |
+| [deepseek-v1](../../configs/concurrency/deepseek-v1.yaml) | `deepseek-flash` | TP4 | 16 | Shared tool checkpoints and fast tail saves |
+
+A slot admits a sequence. A KV budget counts tokens across active sequences. A checkpoint holds the state at a saved boundary. A host prefix cache helps returning requests. These four limits have different units, and increasing any one of them can leave less memory for the others.
+
+## Flash-Next
+
+```sh
+RADIANCE_TP4_SHARED_KV=1 build/bin/radiance --config configs/concurrency/flash-next.yaml
+```
+
+This targets the two-KV-head Flash-Next geometry on four equal attention ranks with exact transfers, 256-wide heads and four-token INT8 pages. Ranks 0 and 2 write their respective head to host RAM. Ranks 1 and 3 consume those copies. A capability check prevents a stock writer from silently writing to the same memory. A valid startup should report shared mirror owners `[0,0,2,2]`. Check the placement summary and make sure the engine actually selected streaming before interpreting results.
+
+- The example asks for 4,194,304 host tokens. With 13 streamed layers and 516 bytes per token per head, the two mirrors take **52.41 GiB**. Four private mirrors would take **104.81 GiB**. These are storage estimates. Add the prefix cache, pinned weights and other host allocations.
+- The example uses 2.13's existing dense-group floor and BF16 block keys. At this size the block keys alone can occupy 3.25 GiB per GPU. GPU rings, maps, scratch, model weights and live state also need to fit. Lower `kv-host-tokens` and `max-num-seqs` together if needed. Start at 8 slots and 2,097,152 tokens for a smaller A/B.
+- `state-cache-dtype: f16` halves the recurrent state payload versus FP32 and may affect draft acceptance and generated tokens. This is separate from the attention KV precision. Use `f32` when testing numerical drift.
+- Our earlier 48 GiB test used window residency, INT8 index keys and FP8 attention KV. The streaming design here mirrors all addressable blocks, including the ones also in VRAM. A shared pair halves host payload relative to private mirrors at fixed geometry. It does not double GPU capacity.
+
+## NemoChonk Nano
+
+The two performance modes are independent experiments. Use exact TP4, four index heads and a 262,144-token maximum context. The renderer and GPU code use the same local-to-global token mapping.
+
+**Latency experiment** with a resident core and replicated index
+
+```sh
+RAD_NEMO_DISTRIBUTED=1 build/bin/radiance --config configs/concurrency/nemo-q8.yaml
+```
+
+Use a TP4-compatible IQ8R conversion with 128-column GDP output groups. Each 384-column shard ends on a group boundary. Verify the actual model file and drafter, as a different conversion can change both performance and output. Eligible long prefill slices split query rows across ranks. Eligible short decode batches divide the key range. Each rank sends logical IDs and scores, and the final selection resolves global winners. Other shapes use the local path. This mode requires at least 256 batched tokens and cannot be combined with index sharding, shared mirrors or streaming.
+
+**Capacity experiment** with the native BF16 trunk and MXFP4 experts
+
+```sh
+RAD_NEMO_INDEX_SHARD=1 RAD_NEMO_SHARED_MIRROR=1 \
+  build/bin/radiance --config configs/concurrency/nemo-capacity.yaml
+```
+
+Each rank stores the index keys for positions congruent to its rank modulo four. Local winners are merged using their original scores and global token IDs. Keeping 2,048 local candidates is sufficient for a global top 2,048 because any discarded key already has 2,048 predecessors within its shard. Ties must use the same token ordering in both stages.
+
+The shared mirror requires a streamed FP8-DS core on every participating layer. Rank 0 writes the host copy. Check for owners `[0,0,0,0]`. For a lower-risk comparison, set 8 slots and 2,097,152 host tokens in **every** arm. Test the unmodified path, index sharding alone, then index sharding plus sharing. The 32-slot profile requests 8,388,608 tokens and should be treated as a capacity target. The earlier single-mirror allocation was 37.125 GiB, before other host memory. Watch memory pressure before trying four private copies.
+
+## Glimmer
+
+Use `glimmer-tp4.yaml` for the one-model control or `glimmer-pool.yaml` for a single endpoint backed by two models. The pool exposes `glimmer` for balancing and `muse-a` and `muse-b` for selecting a particular pair. For repeated turns, selecting the same member can preserve reuse. When measuring the effect of draft depth alone, change only `num-speculative-tokens` and leave topology, batch ceiling and prompt set fixed.
+
+## DeepSeek and shared prefixes
+
+The example uses the **V1** Flash 1214 checkpoint, its matching chat template and live expert profile. It targets a 256 GiB RAM machine with an 80 GiB host pool. The [TP4 Lab V2 preset](../../configs/tp4-ds41-256gib.yaml) references a different checkpoint. Keep the two separate when comparing runs.
+
+```sh
+RADIANCE_DS41_CHAIN=1 RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1 \
+RADIANCE_DS41_CED_SKIP=1 RADIANCE_DS41_CED_COMPACT=1 RADIANCE_DS41_CED_REPLAY=0 \
+RADIANCE_DS41_INDEX_SHORT=1 RADIANCE_DS41_ISOLATE_PREFILL=1 \
+RADIANCE_DS41_TAIL_MIN=2048 RADIANCE_SHARED_HEADS=1 RADIANCE_PREFIX_TRACE=1 \
+  build/bin/radiance --config configs/concurrency/deepseek-v1.yaml
+```
+
+| Control | Effect |
+| --- | --- |
+| `RADIANCE_DS41_ISOLATE_PREFILL=1` | Reserve an eligible long chunk before making decoders wait. Give decoders a turn after it. The model still decides whether it can skip upper layers. |
+| `RADIANCE_DS41_BOUND_GATHER_AHEAD=1` | Optional trial limiting hash work to the next eligible chunk when the independent longer lookahead is off. Leave unset for the example above. |
+| `prefill-staging: "off"` | Use the native 2.13 switch to avoid reserving an expert staging ring. The older `RADIANCE_EXPERT_PREFILL_STAGE=off` remains supported. |
+| `RADIANCE_DS41_TAIL_MIN=2048` | Allow a tail save at least 2,048 reusable tokens past the last interval or prompt start. Requires nearest resume and the compatible unspanned tail-snapshot path. |
+| `RADIANCE_SHARED_HEADS=1` | Try early aligned snapshots for system/tool sections and observed forks. Retain recently reused snapshots preferentially. Pending hits take priority. Requires checkpoint support, prefix caching, nearest resume and an unspanned prefill. |
+| `RADIANCE_DS41_SHARED_HEADS=1` | Older DeepSeek-only switch. An explicit `RADIANCE_SHARED_HEADS` setting takes precedence. |
+| `RADIANCE_PREFIX_TRACE=1` | Measure overlap, attention hits, checkpoint hits and actual reuse between consecutive eligible prompts in the same client loop. |
+
+For the matched cache test, start with shared heads off, 96 checkpoint slots and 8,192 MiB host prefix cache. Turn on shared heads first. Change the two pools separately before combining 192 slots and 16,384 MiB. Keep the 16 active slots and the 32,768-token interval fixed. Compare the same conversation sequence, including intervening requests that put pressure on the cache.
+
+For tracing, supply a fresh random lowercase UUIDv4 per conversation loop in `X-Radiance-Prefix-Trace`. Reuse it for that loop's related single-choice text chat requests. To match an existing client, set `RADIANCE_PREFIX_TRACE_HEADER` to its dedicated header name. Do not send user IDs or secrets. The key never authorizes reuse. The scheduler compares fingerprints of 16-token spans for up to 32 recent loops within ten minutes. Read aggregate counters from `/metrics`, including `radiance:prefix_trace_common_tokens_total` and `radiance:prefix_trace_covered_tokens_total`. Protect telemetry like other server metrics.
+
+## Validating a build
+
+1. Build the matching architecture and kernel plugins. Check each YAML with `--check`, then confirm the live placement, cache dtype, draft depth and mirror owners. Capture the build revision, model hash and startup allocation for both arms.
+2. Run the [CPU regression suites](../../tools/tp4/check-host.sh). On a ROCm build use `ctest --test-dir build -R '^sdsa_device_test$' --output-on-failure` for selection and store checks. An explicit skip means the test still needs a compatible GPU. Run the two focused writer and four-rank collective checks below from the same HIP build.
+3. With the new switches off and on, check known end-of-prompt markers, structured JSON, required and named tool calls, and reuse after a changed tool list. Check replica equality and repeated graph replay before interpreting speed. Start with short prompts and one long pair.
+4. Use the [benchmark client](../../tools/tp4/README.md) to compare identical prompts, generation limits and cold/warm conditions. For a capacity result, look for a common decode interval on the server, no preemption, stable free host memory and completed requests. Client-side overlap alone cannot establish that the GPUs decoded them together.
+
+On a machine with four idle, peer-connected R9700s, leave all four GPUs visible for the collective test.
+
+```sh
+export RADIANCE_HOME="$PWD/build/radiance_home"
+build/bin/r4d_selftest "$RADIANCE_HOME/kernels/libr4d.so" --case kv_store_streamed_i8
+build/bin/r4d_selftest "$RADIANCE_HOME/kernels/libr4d.so" --case dspark_walk_step_f32
+```
+
+The writer test checks which logical rank may modify the shared copy. The collective test checks four-card messaging. Neither tests complete multi-rank inference under graph replay. Run both a control and an enabled server for that comparison.
