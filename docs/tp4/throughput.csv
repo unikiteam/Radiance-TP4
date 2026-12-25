@@ -15,9 +15,9 @@ DeepSeek V4.1 Flash V1,32768 interval / 2048 tail,1,252001,512,50.089911,5030.97
 NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,1025,1024,0.210893,4860.2854,105.5216,client,
 NemoChonk Nano,BF16 trunk / sharded index / shared mirror,32,32800,1024,20.397099,1608.0718,1106.6309,full_overlap,9.5949
 NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,8193,1024,1.437083,5701.1329,102.5661,client,
-NemoChonk Nano,BF16 trunk / sharded index / shared mirror,8,65544,1024,18.784062,3489.341,466.9922,full_overlap,11.0923
+NemoChonk Nano,BF16 / 48 slots / MTP2 / edge fix / 8 prefill steps,48,393270,1024,68.820596,5714.4231,1216.3854,full_overlap,35.3646
 NemoChonk Nano,BF16 trunk / sharded index / shared mirror,1,252001,1024,83.432256,3020.4265,52.5478,client,
-NemoChonk Nano,BF16 trunk / sharded index / shared mirror,2,504002,1024,185.276905,2720.2635,88.9059,full_overlap,19.1438
+NemoChonk Nano,BF16 / 48 slots / MTP2 / edge fix / 8 prefill steps,48,12096054,4096,4419.314234,2737.0885,552.5301,full_overlap,151.5972
 DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,1,8192,1024,1.679062,4878.9151,100.4243,client,
-DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,16,131076,1024,50.145005,2613.9393,469.385,full_overlap,13.1086
-DeepSeek V4.1 Flash V1,32768 interval / 2048 tail / 192 checkpoints,2,504000,8192,157.026252,3209.6544,179.4669,full_overlap,38.3023
+DeepSeek V4.1 Flash V1,32 slots / 32 checkpoints / 100 GiB expert pool,32,262152,1024,75.882300,3454.7187,587.8667,full_overlap,44.5390
+DeepSeek V4.1 Flash V1,32 slots / 32 checkpoints / 100 GiB expert pool,30,7560006,10000,3295.889500,2293.7680,189.4372,full_overlap,586.9440

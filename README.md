@@ -21,19 +21,19 @@ Four R9700s, earlier builds. **1×** is one request. **Clients** is the largest 
 | NemoChonk mixed | 8k | 7,238 | 126.0 | 1.13 s | **8** | 5,830 | **549.4** | 11.24 s |
 | NemoChonk mixed | 252k | — | — | — | **8** | 5,486 | **327.8** | 367.50 s |
 | NemoChonk BF16 | 1k | 4,860 | 105.5 | 0.21 s | **32** | 1,608 | **1,106.6** | 20.40 s |
-| NemoChonk BF16 | 8k | 5,701 | 102.6 | 1.44 s | **8** | 3,489 | **467.0** | 18.78 s |
-| NemoChonk BF16 | 252k | 3,020 | 52.5 | 83.43 s | **2** | 2,720 | **88.9** | 185.28 s |
+| NemoChonk BF16 | 8k | 5,701 | 102.6 | 1.44 s | **48** | 5,714 | **1,216.4** | 68.82 s |
+| NemoChonk BF16 | 252k | 3,020 | 52.5 | 83.43 s | **48** | 2,737 | **552.5** | 4419.31 s |
 | Glimmer 30B | 8k | 3,491 | 79.2 | 2.35 s | — | — | — | — |
 | Glimmer 30B | 252k | 2,282 | 66.4 | 110.44 s | **2** | 4,674 | **124.8**† | 107.83 s |
 | DeepSeek Flash | 768 | 1,926 | 144.2 | 0.40 s | **16** | 1,575 | **695.1** | 7.80 s |
-| DeepSeek Flash | 8k | 4,879 | 100.4 | 1.68 s | **16** | 2,614 | **469.4** | 50.15 s |
-| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | **2** | 3,210 | **179.5** | 157.03 s |
+| DeepSeek Flash | 8k | 4,879 | 100.4 | 1.68 s | **32** | 3,455 | **587.9** | 75.88 s |
+| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | **30** | 2,294 | **189.4** | 3295.89 s |
 
-Input is rounded per request. A dash means we have no matching run. **Total prefill** divides all input tokens by the last TTFT, including queueing. **Total decode** counts output while all clients were generating together. † Glimmer used two TP2 replicas. Its 124.8 tok/s sums the two client rates because the sampler saw only one replica.
+Single and concurrent columns can use different slot counts, scheduling and output budgets. Input is rounded per request. A dash means we have no matching run. **Total prefill** divides all input tokens by the last TTFT, including queueing. **Total decode** counts output while all clients were generating together. † Glimmer used two TP2 replicas. Its 124.8 tok/s sums the two client rates because the sampler saw only one replica.
 
-**Doubling the batch size slowed NemoChonk down.** With 8k prompts on NemoChonk BF16, 16 arrivals delivered 268 output tokens/s end to end. At 32 arrivals that fell to 223. The table shows eight because that was the largest batch in which every request decoded together. [See the client sweeps](docs/tp4/benchmarks.md#how-many-short-requests-should-run-together) for the larger bursts and latency tradeoffs.
+**NemoChonk BF16.** The 8k and 252k batches used 48 slots, two draft tokens and a fix for a crash near 258k. The 252k batch held **12,216,948 active tokens**. At that load the last request waited 73.7 minutes for its first token. [Capacity trials and tradeoffs](docs/tp4/benchmarks.md#nemochonk-capacity-trials)
 
-**DeepSeek at 252k.** All 16 requests finished, but at most four decoded together. Those four generated 159.4 tokens/s combined for 36.3 seconds. The table shows the two-client run because both clients overlapped. [Full 16-request results](docs/tp4/benchmarks.md#deepseek-v41-flash-v1-252k-input-tokens-per-request)
+**DeepSeek at 252k.** The original 16-slot profile peaked at four simultaneous decoders. In the 32-slot trial, **all 30 long clients decoded together** for 586.9 seconds. The last request waited 54.9 minutes for its first token. This profile moved memory from prefix reuse to active requests. [Results and cache tradeoff](docs/tp4/benchmarks.md#deepseek-capacity-trials)
 
 Flash-Next used 32 slots for single requests and 64 for batches. NemoChonk split computation in the mixed runs and split index storage in the BF16 runs. DeepSeek used code prompts at 768 tokens and synthetic engineering records at 8k and 252k. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Exact measurements](docs/tp4/throughput.csv)
 
