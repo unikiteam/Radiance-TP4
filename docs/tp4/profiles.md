@@ -40,7 +40,7 @@ The two performance modes are independent experiments. Use exact TP4, four index
 RAD_NEMO_DISTRIBUTED=1 build/bin/radiance --config configs/concurrency/nemo-q8.yaml
 ```
 
-Use a TP4-compatible IQ8R conversion with 128-column GDP output groups. Each 384-column shard ends on a group boundary. Verify the actual model file and drafter, as a different conversion can change both performance and output. Eligible long prefill slices split query rows across ranks. Eligible short decode batches divide the key range. Each rank sends logical IDs and scores, and the final selection resolves global winners. Other shapes use the local path. This mode requires at least 256 batched tokens and cannot be combined with index sharding, shared mirrors or streaming.
+Use a TP4-compatible IQ8R conversion with 128-column GDP output groups. [TP4 Lab’s recipe](../../data/recipes/nemochonk-nano-iq8r-head-tp4.recipe) supplies this layout. Its output head may differ from the local conversion used in the historical trial. Each 384-column shard ends on a group boundary. Verify the actual model file and drafter, as a different conversion can change both performance and output. Eligible long prefill slices split query rows across ranks. Eligible short decode batches divide the key range. Each rank sends logical IDs and scores, and the final selection resolves global winners. Other shapes use the local path. This mode requires at least 256 batched tokens and cannot be combined with index sharding, shared mirrors or streaming.
 
 **Capacity experiment** with the native BF16 trunk and MXFP4 experts
 
@@ -59,7 +59,7 @@ Use `glimmer-tp4.yaml` for the one-model control or `glimmer-pool.yaml` for a si
 
 ## DeepSeek and shared prefixes
 
-The example uses the **V1** Flash 1214 checkpoint, its matching chat template and live expert profile. It targets a 256 GiB RAM machine with an 80 GiB host pool. The [TP4 Lab V2 preset](../../configs/tp4-ds41-256gib.yaml) references a different checkpoint. Keep the two separate when comparing runs.
+The example uses [Pearcenator's **V1** Flash 1214 files](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/a6172de2f68768f8f8e53e359940e6ed6864fea9). Place the `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` checkpoint, `deepseek41-1214-minja.jinja` and `ds41-1214-live-expert-profile-43l.json` together under `/models/` with their original filenames. It targets a 256 GiB RAM machine with an 80 GiB host pool. The [TP4 Lab V2 preset](../../configs/tp4-ds41-256gib.yaml) references a different checkpoint. Keep the two separate when comparing runs.
 
 ```sh
 RADIANCE_DS41_CHAIN=1 RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1 \

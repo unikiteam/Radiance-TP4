@@ -122,6 +122,8 @@ Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,effective_input,tok/s,5145.75
 Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_overlap,s,14.4486
 Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_all,tok/s,1401.9391
 Qwen3.8 Flash-Next,slots,64 slots,64 x 8192 + 1024,decode_each,tok/s,21.9053
+NemoChonk Nano,bf16-key-loads,Native,2 x 252001 retrieval,effective_input,tok/s,2075
+NemoChonk Nano,bf16-key-loads,Packed,2 x 252001 retrieval,effective_input,tok/s,4166
 NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,effective_input,tok/s,4144.1161
 NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,max_ttft,s,121.6187
 NemoChonk Nano,selection,Q8 / Baseline,2 x 252001 + 1024,decode_each,tok/s,59.9843
@@ -237,6 +239,30 @@ Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 15,1 x 252001 + 256,decode_client_1
 Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,effective_input,tok/s,2281.7864
 Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,max_ttft,s,110.4402
 Muse Glimmer 1.5 30B,draft-depth,TP2 / draft 3,1 x 252001 + 256,decode_client_1,tok/s,66.3656
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,host_ram,GiB,192
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,host_ram,GiB,256
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,expert_pool,GiB,44
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,expert_pool,GiB,80
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,active_slots,requests,8
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,active_slots,requests,16
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,checkpoint_slots,snapshots,64
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,checkpoint_slots,snapshots,192
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,planned_kv,tokens,286246
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,planned_kv,tokens,4194362
+DeepSeek V4.1 Flash V1,working-system,First working,Allocation,host_prefix,GiB,0.5
+DeepSeek V4.1 Flash V1,working-system,Combined,Allocation,host_prefix,GiB,16
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 16000 cold,effective_input,tok/s,2741
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 16000 cold,effective_input,tok/s,4986
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 16000 cold,max_ttft,s,5.838
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 16000 cold,max_ttft,s,3.209
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 16000 warm,max_ttft,s,0.1372
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 16000 warm,max_ttft,s,0.1439
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 16000 warm,cached,tokens,15984
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 16000 warm,cached,tokens,15984
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 252001 retrieval,effective_input,tok/s,2831
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 252001 retrieval,effective_input,tok/s,5295
+DeepSeek V4.1 Flash V1,working-system,First working,1 x 252001 retrieval,max_ttft,s,89.018
+DeepSeek V4.1 Flash V1,working-system,Combined,1 x 252001 retrieval,max_ttft,s,47.591
 DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,effective_input,tok/s,3420.8556
 DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,max_ttft,s,73.6661
 DeepSeek V4.1 Flash V1,checkpoint-interval,8192,1 x 252001 + 512,decode_client_1,tok/s,68.6093

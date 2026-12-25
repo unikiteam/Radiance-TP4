@@ -59,6 +59,10 @@ Increasing scheduler slots from 32 to 64 preserved 16-way long decode at 49.86 t
 
 The starting point was [hazyumps' Radiance 2.10.1 tree](https://codeberg.org/hazyumps/radiance/commit/bbf93b222d9ca589f8c5242030ef29cf65c3dfa1) and [1337Hero's native checkpoint](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance). We tested two distinct ways to distribute the work.
 
+### Sharing key loads within a sequence
+
+The original native BF16 trunk with MXFP4 experts spent much of prefill scoring the same keys for nearby queries. Our first patch grouped up to 32 rows from a single sequence, even when other sequences shared the batch. We also split histogram updates across eight stripes to reduce contention. Two 252,001-token marker prompts went from **2,075 to 4,166 input tok/s**. One of the patched replies hit its 192-token limit before returning the marker. This first experiment measured time to first token and exposed the need for a larger output budget. It provides no evidence of improved accuracy. The Q8 experiments below start after that optimization and use a different task.
+
 ### Distributing computation
 
 Two simultaneous requests each read 252,001 tokens and generated 1,024 at temperature zero and low reasoning. Both used all their output tokens for reasoning. The benchmark measured generation speed. Separate marker checks tested visible replies. The server used eight slots, MTP2, FP8 core KV, 2,048 batched tokens and MXFP4 experts in VRAM.
@@ -105,7 +109,24 @@ Each pair used two distinct prompts totaling 504,003 tokens with 1,024 generated
 
 ## DeepSeek V4.1 Flash
 
-These runs used [Pearcenator's TP4 Lab at Radiance 2.11](https://github.com/Pearcenator/RadianceTP4-Lab/tree/871d5a108c57b4567c498235166fddc50e244142) and the original **1214 V1 YOCO/RCO IQR-V4** weights. The 2.13 upstream presets target a different V2 checkpoint. The host had 256 GiB RAM. We used 16 active slots, FP8 KV, 4,096-token chunks, an 80 GiB host pool, Engram in RAM and fixed three-token verification.
+These runs used [Pearcenator's TP4 Lab at Radiance 2.11](https://github.com/Pearcenator/RadianceTP4-Lab/tree/871d5a108c57b4567c498235166fddc50e244142) and the original **1214 V1 YOCO/RCO IQR-V4** weights. The 2.13 upstream presets target a different V2 checkpoint.
+
+### From the first working system to the combined profile
+
+The first disk-backed trial processed about 4,096 prompt tokens in 100 seconds before we stopped it. Keeping the 103 GiB Engram table in RAM made the 192 GiB host usable. The comparison below starts with that first completed RAM run. On the 256 GiB machine we could move more experts to the host, leaving more VRAM for active KV. The software, scheduling and checkpoint settings also changed.
+
+| Measurement | First working profile | Combined profile |
+| --- | ---: | ---: |
+| Host RAM / expert pool | 192 / 44 GiB | 256 / 80 GiB |
+| Active slots / saved checkpoints | 8 / 64 | 16 / 192 |
+| Active KV allocation | 286,246 tokens | 4,194,362 tokens |
+| Host prefix cache | 0.5 GiB | 16 GiB |
+| Cold 16,000-token input | 2,741 tok/s | 4,986 tok/s |
+| Warm repeat, TTFT | 137.2 ms | 143.9 ms |
+| Cold 252,001-token retrieval | 2,831 tok/s | 5,295 tok/s |
+| Retrieval TTFT | 89.018 s | 47.591 s |
+
+The two warm requests both reused 15,984 tokens. The single-stream decode samples had different output lengths, so we omit a speedup for those runs. Retrieval and sustained generation are distinct workloads. The following controlled comparisons used 256 GiB RAM, 16 active slots, FP8 KV, 4,096-token chunks, an 80 GiB host pool, Engram in RAM and fixed three-token verification.
 
 ### Reducing pauses during prefill
 
@@ -123,7 +144,7 @@ The long test used **one** request with 512 generated tokens. The 16-stream test
 
 We varied the policy for saving shared system and tool prefixes, the number of saved checkpoints and the host attention cache on the same image. All profiles used the 32,768 interval and 2,048 tail threshold. Saved checkpoints persist across turns and do not increase the active slot count.
 
-| Shared prefixes | Saved checkpoints | Host cache | Common tool tokens reused | Old sessions hit | Four long replays | 56 returns | All 179 probes |
+| Shared prefixes | Saved checkpoints | Host cache | Common tokens reused across 30 tool follow-ups | Old sessions hit | Four long replays | 56 returns | All 179 probes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Off | 96 | 8 GiB | 58.23% | 0/12 | 84.97 s | 131.04 s | 469.82 s |
 | On | 96 | 8 GiB | 87.05% | 0/12 | 85.63 s | 119.67 s | 463.20 s |
