@@ -5,7 +5,7 @@
 | Model | Question | Observed result |
 | --- | --- | --- |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | Can 16 independent requests each use 262,000 tokens? | Sharing the 48 GiB host store let all 16 finish without preemption. The private control preempted after reaching 13 simultaneous decoders. |
-| [NemoChonk Nano](#nemochonk-nano) | Can four ranks split sparse selection? | On the Q8 long pair, distributing the work raised decode from 68.1 to 97.4 tok/s per request. |
+| [NemoChonk Nano](#nemochonk-capacity-trials) | How many independent 252k inputs can the native BF16 trunk serve together? | All 48 streams advanced together for 151.6 seconds at 552.5 tok/s combined. |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | How should two long requests use four cards? | Two TP2 replicas with three draft tokens delivered 63.4 and 61.4 tok/s. The TP4 control with 15 drafts delivered 10.0 and 10.7. |
 | [DeepSeek V4.1 Flash](#deepseek-v41-flash) | Can an agent resume a conversation after other sessions intervene? | Shared prefixes and larger caches cut the sum of first-token waits across 56 returning requests from 131.04 to 28.46 seconds. |
 
@@ -24,7 +24,7 @@ Most cells are single passes. These are engineering measurements on synthetic tr
 
 ## Throughput table method
 
-The [README comparison](../../README.md#single-request-and-concurrent-throughput) draws on [22 measured runs](throughput.csv). Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each model variant and prompt size we chose the largest verified group with simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
+The [README comparison](../../README.md#single-request-and-concurrent-throughput) shows the native BF16 trunk with MXFP4 experts for NemoChonk. The [22-run archive](throughput.csv) also retains three earlier mixed-checkpoint measurements. Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each displayed model and prompt size we chose the largest verified group with simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
 
 - **Effective prefill** uses all input tokens divided by the last TTFT. This includes admission time and any overlapping generation. A larger batch can have lower effective prefill and higher total decode.
 - **Single-client decode** uses output tokens after the first divided by elapsed time from the first streamed reasoning or content token to completion. The CSV calls this `client`. On Flash-Next this gives 163.1 tok/s at 252k. Sampling only the steady decode phase of that same request gave 165.2 tok/s.
@@ -305,6 +305,54 @@ The earlier 16-slot trial used 8,192 output tokens. Both the server settings and
 
 - **Flash-Next** has a matched server-setting comparison. At 64 simultaneous 8,192-token inputs with 1,024 output tokens each, 32 → 64 slots improved end-to-end output from 451.4 to 475.2 tok/s. Median TTFT fell from 57.5 to 48.0 s, but median client decode fell from 16.2 to 12.3 tok/s. In the [mixed workload](#sharing-the-host-copy), short requests took much longer at 64 slots. Use 32 for mixed interactive traffic and consider 64 for dedicated short batches.
 - **Glimmer** used eight slots per TP2 replica. Only two long clients were measured through the pool. The existing evidence supports the topology for that pair. The best slot count for shorter prompts remains open.
+
+## Admitting short requests during long batches
+
+We tested the long-request budget on four R9700s using patched versions of the deployed engines. The [mixed-traffic CSV](mixed-traffic.csv) lists each client count, timing window and the short probes sent at that load. The 2.13 port has separate host regression tests.
+
+Each long client supplied about 252,000 tokens and requested 10,000 output tokens with EOS ignored. We kept earlier streams active while adding new clients. Each row measures simultaneous progress during the first 30 seconds of joint decode, excluding prefill and short probes. Short requests asked for a marker from the start of about 8k tokens. Each latency is a single time to first streamed token, including reasoning. We closed long streams deliberately after measuring overlap. The completed bursts appear in the capacity tables above.
+
+### NemoChonk with a 48-slot pool
+
+The 2.10.1 BF16/MXFP4 server kept 12,582,912 tokens of physical capacity, two draft tokens, 2,048-token prefill chunks and eight prefill steps between decode turns during bulk loading. We enabled experimental selective KV eviction. The 6,291,456-token admission budget allowed 24 full reservations. The threshold was 32,768 tokens with four slots reserved for shorter work.
+
+| Long clients | Joint tok/s | Mean tok/s per client | Short TTFT during prefill | Short TTFT during decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 211.4 | 26.4 | 2.20 s | 3.05 s |
+| 16 | 283.7 | 17.7 | 2.79 s | 5.25 s |
+| 24 | 283.5 | 11.8 | 3.92 s | 6.59 s |
+| 32 | 343.8 | 10.7 | 3.42 s | 8.66 s |
+| 48 | 459.5 | 9.6 | — | — |
+
+At 24 active and 24 queued, the short request bypassed the entire long queue. We then canceled 16 waiters and one active stream. The oldest remaining waiter started computing. For the last two rows the test harness released the long budget and slot reserve while retaining short-request scheduling. At 48 every slot was occupied. After we released one, a probe alongside the remaining 47 streams took 18.87 seconds to its first token. All nine probes returned their markers. There were no preemptions or additional swap usage.
+
+The 48-client run peaked at 12,231,251 active tokens. It averaged 599.6 tok/s over 95 seconds and 667.4 tok/s after the first minute. The earlier 48-client burst averaged about 485 tok/s over its first 95 seconds and 651 tok/s in seconds 60–95. The ramp was faster in this trial. Different arrival patterns and intervening probes prevent attributing the difference solely to selective eviction.
+
+### DeepSeek Flash with a 16-slot pool
+
+The 2.11.0 server kept 4,194,362 tokens of physical capacity, 192 checkpoint slots and a 16 GiB prefix cache. We used isolated 4,096-token prefills with `prefill-interleave: 0`, draft depth three and thinking off. The admission budget was 2,097,152 tokens with the same threshold and short-slot reserve as NemoChonk.
+
+| Long clients | Joint tok/s | Mean tok/s per client | Short TTFT during prefill | Short TTFT during decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 133.8 | 33.4 | 5.87 s | 2.72 s |
+| 8 | 167.1 | 20.9 | 3.12 s | 2.86 s |
+
+All four short probes returned their markers. With eight clients decoding and eight waiting, a short request passed the long queue. We canceled seven waiters, released an active stream and verified the remaining waiter started computing. All eight streams advanced in the 95-second overlap window, averaging 193.4 tok/s combined and 24.2 tok/s per client. After the first minute, joint decode reached 212.6 tok/s. There were no preemptions or additional swap usage.
+
+For interactive traffic, start at 16 full reservations on NemoChonk (4,194,304 tokens) and eight on DeepSeek (2,097,152 tokens). NemoChonk's 16-client row was measured below a 24-reservation ceiling. It matched 24 for early total throughput and gave each client more tokens per second. A larger budget can make sense for offline work. The best budget depends on the traffic mix.
+
+### Do excess requests wait?
+
+We checked the deployed limits separately with 34k–37k input tokens and an output limit of 220,000 tokens per long request. This filled the reservation budget while physical KV and sequence slots were still available. We kept each waiting HTTP connection open, let an active request finish normally and checked that the waiting client received the correct answer.
+
+| Model | Slots | Budget in tokens | First waiting request | Time queued | TTFT from submission | Short TTFT while queued |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NemoChonk Nano | 48 | 4,194,304 | 17th | 18.54 s | 28.35 s | 0.66 s |
+| DeepSeek Flash | 16 | 2,097,152 | 9th | 79.48 s | 86.59 s | 2.30 s |
+
+Both waiting clients received HTTP 200 on their original connections, with no scheduler preemption. The short arithmetic prompts were 28 tokens for NemoChonk and 18 for DeepSeek. Each timing is a single observation. We closed the remaining synthetic load streams after checking the answers.
+
+Both services treat histories of at least 32,768 tokens as long and leave four slots available for shorter requests. The long budget controls which requests start. The separate server limit of 1,024 running and waiting choices still applies, as do client and proxy timeouts.
 
 ## Repeating the comparisons on 2.13
 

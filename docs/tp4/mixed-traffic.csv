@@ -1,0 +1,8 @@
+model,radiance_version,slots,kv_capacity_tokens,long_budget_tokens,long_clients,early_seconds,early_decode_tok_s,early_tok_s_per_client,short_ttft_prefill_s,short_ttft_decode_s,overlap_seconds,overlap_decode_tok_s,after_60s_decode_tok_s,peak_active_tokens
+NemoChonk Nano BF16,2.10.1,48,12582912,6291456,8,29.72,211.4,26.4,2.2,3.05,32.24,212.8,,2024070
+NemoChonk Nano BF16,2.10.1,48,12582912,6291456,16,29.74,283.7,17.7,2.79,5.25,32.26,287.5,,4053516
+NemoChonk Nano BF16,2.10.1,48,12582912,6291456,24,29.74,283.5,11.8,3.92,6.59,32.27,288.8,,6085636
+NemoChonk Nano BF16,2.10.1,48,12582912,lifted,32,29.75,343.8,10.7,3.42,8.66,32.27,344.3,,8119981
+NemoChonk Nano BF16,2.10.1,48,12582912,lifted,48,29.78,459.5,9.6,,,95.36,599.6,667.4,12231251
+DeepSeek V4.1 Flash,2.11.0,16,4194362,2097152,4,29.71,133.8,33.4,5.87,2.72,32.23,136.3,,1013276
+DeepSeek V4.1 Flash,2.11.0,16,4194362,2097152,8,29.72,167.1,20.9,3.12,2.86,95.34,193.4,212.6,2043594
