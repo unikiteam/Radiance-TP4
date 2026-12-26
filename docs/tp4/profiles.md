@@ -83,6 +83,22 @@ For the matched cache test, start with shared heads off, 96 checkpoint slots and
 
 For tracing, supply a fresh random lowercase UUIDv4 per conversation loop in `X-Radiance-Prefix-Trace`. Reuse it for that loop's related single-choice text chat requests. To match an existing client, set `RADIANCE_PREFIX_TRACE_HEADER` to its dedicated header name. Do not send user IDs or secrets. The key never authorizes reuse. The scheduler compares fingerprints of 16-token spans for up to 32 recent loops within ten minutes. Read aggregate counters from `/metrics`, including `radiance:prefix_trace_common_tokens_total` and `radiance:prefix_trace_covered_tokens_total`. Protect telemetry like other server metrics.
 
+## Keeping short requests responsive
+
+Set `RADIANCE_LONG_TOKEN_BUDGET` on the server process to limit how much **active long-request work** is admitted. The default is zero, which leaves this policy off. This setting does not allocate memory, resize the KV pool, shorten the model context or change the global sequence limit.
+
+| Environment variable | Default | Effect when enabled |
+| --- | ---: | --- |
+| `RADIANCE_LONG_TOKEN_BUDGET` | 0 | Maximum sum of long-request reservations, in tokens. Count all ranks together, once per request. |
+| `RADIANCE_LONG_THRESHOLD` | 32768 | A request becomes long when its input plus output so far reaches this length. |
+| `RADIANCE_SHORT_SLOTS` | 4 | Leave this many active slots available to shorter work. Long requests can use at least one slot. Short requests can use all slots. |
+
+For a long generation, reserve the entire input (including cached tokens) plus its output limit, capped by the model context. An unset or unbounded output limit reserves the context. Embeddings pay for their input only. Give a realistic output limit to avoid reserving an entire context for every long request. A 6,291,456-token budget fits 24 full 262,144-token reservations. A 2,097,152-token budget fits eight.
+
+A long request that cannot fit waits ahead of subsequent long requests. Shorter requests may pass it. The scheduler makes time for short prompts and decoding during longer prefills. A single oversized long request may run alone among long requests. A short request that grows past the threshold counts on subsequent admissions. The scheduler does not evict running work to restore this soft limit. Existing KV, queue and slot limits still apply.
+
+For NemoChonk with the streamed FP8 cache, `RADIANCE_NEMO_WARM_KV=1` also enables experimental selective invalidation across staged prefill. The stage and decode ring share storage. Before staging, the server invalidates physical rows about to be overwritten and any stale copies of incoming token IDs. Unaffected entries can survive the return to decode. This path requires the single-token 528-byte layout. The default is off. Check the log for `NemoChonk warm KV: selective eviction active` and watch for fallback warnings. Test correctness and latency before enabling it in production.
+
 ## Validating a build
 
 1. Build the matching architecture and kernel plugins. Check each YAML with `--check`, then confirm the live placement, cache dtype, draft depth and mirror owners. Capture the build revision, model hash and startup allocation for both arms.
