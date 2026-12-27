@@ -757,6 +757,8 @@ int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_i8h(const RadArgs*, RadStream);
+int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r4d_logits_vocab.hip). */
 int r4d_rad_logits_gemm_vocab(const RadArgs*, RadStream);
@@ -822,6 +824,7 @@ R4D_HOOKS(iqr_vocab)
 R4D_HOOKS(moe_iqr)
 R4D_HOOKS(moe_iqr_mod4)
 R4D_HOOKS(i8_logits)
+R4D_HOOKS(i8h_logits)
 R4D_HOOKS(hc_e4m3)
 R4D_HOOKS(mtp_e4m3)
 R4D_HOOKS(w4)
@@ -1005,6 +1008,8 @@ int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_cols(const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_k128_scale_add_topk(const RadArgs*, RadStream);
+int64_t r4d_rad_logits_gemm_k128_scale_add_topk_scratch(const RadArgs*);
 
 /* -- the decomposed sampler chain (r4d_sample_stages_f32.hip) --
  *
@@ -1062,6 +1067,7 @@ int r4d_shape_rope           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_kv_store       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_kv_store_streamed (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_logits_gemm    (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_logits_gemm_k128_scale_add_topk(const RadParam*, int, int operand, RadOpdDesc*);
 
 
 int r4d_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);

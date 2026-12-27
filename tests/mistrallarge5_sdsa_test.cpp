@@ -673,12 +673,18 @@ struct Tp4Options {
     const char* distributed = "RAD_NEMO_DISTRIBUTED";
     bool had_distributed = std::getenv(distributed);
     std::string old_distributed = had_distributed ? std::getenv(distributed) : "";
+    const char* rows = "RADIANCE_DSA_ROW_SHARD";
+    bool had_rows = std::getenv(rows);
+    std::string old_rows = had_rows ? std::getenv(rows) : "";
     Tp4Options(bool stripe, bool share, bool split = false) {
+        unsetenv(rows);  // Exercise the TP4 Lab default alongside the explicit Nano modes.
         setenv(distributed, split ? "1" : "0", 1);
         setenv(shard, stripe ? "1" : "0", 1);
         setenv(mirror, share ? "1" : "0", 1);
     }
     ~Tp4Options() {
+        if (had_rows) setenv(rows, old_rows.c_str(), 1);
+        else unsetenv(rows);
         if (had_distributed) setenv(distributed, old_distributed.c_str(), 1);
         else unsetenv(distributed);
         if (had_shard) setenv(shard, old_shard.c_str(), 1);
@@ -688,6 +694,25 @@ struct Tp4Options {
     }
 };
 } // namespace
+
+TEST(nemo_tp4_row_sharding_gathers_padded_prefill_only_with_a_replicated_index) {
+    Tp4Options options(false, false);
+    // 513 rows put a partial final slice on rank 3. Two layers gather ids and lengths.
+    const Geom g = sdsa_geom(false, 4, 3, 513, 262144);
+    for (bool enabled : { true, false }) {
+        if (!enabled) setenv(options.rows, "0", 1);
+        auto x = build(g, false);
+        REQUIRE(x);
+        CHECK_EQ(x->w.slots_part != 0, enabled);
+        std::vector<std::string> ops;
+        run_step(*x, {1}, {512}, 513, &ops, 65536);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), enabled ? 4 : 0);
+        run_step(*x, {}, {127}, 127, &ops, 65536);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
+        run_step(*x, {}, {256}, 256, &ops, 0);
+        CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
+    }
+}
 
 TEST(nemo_tp4_stripes_own_one_quarter_index_and_merge_every_slice) {
     for (int rank = 0; rank < 4; ++rank) {
@@ -701,6 +726,7 @@ TEST(nemo_tp4_stripes_own_one_quarter_index_and_merge_every_slice) {
         cfg.fp8_kv = true;
         auto x = build(g, q8, cfg);
         REQUIRE(x);
+        CHECK(!x->w.slots_part && !x->w.len_part);
         const auto& index = x->b.kv_groups[x->caches.index - 1];
         CHECK(!index.replicated);
         CHECK(index.dense);
@@ -837,6 +863,7 @@ TEST(nemo_tp4_distributes_long_rows_and_keys_with_replicated_storage) {
         cfg.fp8_kv = true;
         auto x = build(g, q8, cfg);
         REQUIRE(x);
+        CHECK(!x->w.slots_part && !x->w.len_part);
         const auto& index = x->b.kv_groups[x->caches.index - 1];
         CHECK(index.replicated);
         CHECK(x->b.kv_groups[x->caches.core - 1].replicated);

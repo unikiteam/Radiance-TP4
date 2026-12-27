@@ -3,7 +3,7 @@ server:
   port: 11437
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
-  gpu-memory-mib: 31232
+  gpu-memory-mib: 31744
   host-mib: 225280
 models:
   hy4.1-flash:
@@ -17,12 +17,13 @@ models:
     ngram-placement: ram
     kv-cache-dtype: i8
     prefix-cache-mib: 65536
-    max-model-len: 524288
+    max-model-len: 262144
     max-num-seqs: 16
-    max-num-batched-tokens: 4096
+    max-num-batched-tokens: 8192
     prefill-staging: "off"
     num-speculative-tokens: 4
     draft-window: fixed
     draft-coupling: "on"
     draft-verify: traversal
     draft-suffix: "on"
+    checkpoint-interval: 8192

@@ -6,7 +6,7 @@ With 252,000 input tokens per request, we measured **48 simultaneous NemoChonk d
 
 [Benchmarks](docs/tp4/benchmarks.md) · [Measurements (CSV)](docs/tp4/benchmarks.csv) · [Profiles and switches](docs/tp4/profiles.md) · [Benchmark client](tools/tp4/README.md) · [Upstream README](README-TP4-LAB.md)
 
-> **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/9b379fcdd5d91b0933b4d4bcacc3db29873b0919), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. GPU results come from earlier builds, including patched Radiance 2.10.1 for NemoChonk and 2.11.0 for DeepSeek. The combined 2.13 code still needs a four-card validation run. Build the engine and its plugins together.
+> **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/b4ce93488b69ee12ebeb63b8953541ff4298d0b9), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. GPU results come from earlier builds, including patched Radiance 2.10.1 for NemoChonk and 2.11.0 for DeepSeek. The combined 2.13 code still needs a four-card validation run. Build the engine and its plugins together.
 
 ## Single request and concurrent throughput
 

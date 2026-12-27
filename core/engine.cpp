@@ -1757,6 +1757,9 @@ int Engine::prepare_release(const RadBatch* b) {
             kvstream_bound_live(&ranks_[i]->ctx, scaled_runs, &scaled_copy);
         }
     }
+    /* Host mirrors of derived buffers (e.g. prefill_tail_anchors) for every rank. */
+    const auto* dh = sched_.step_derived_host(b);
+    for (auto& rk : ranks_) rk->ctx.set_derived_host(dh);
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
     return ckpt_stage_arm(b);
 }
@@ -1794,6 +1797,9 @@ int Engine::issue_ahead(const RadBatch** out) {
         std::all_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
             return EarlyTiering::ready((int)rank->program.meta.n_layers, rank->ctx.n_route_layers(),
                                        rank->heat.enabled(), rank->mover.dma_active());
+        }) &&
+        std::any_of(ranks_.begin(), ranks_.end(), [](const auto& rank) {
+            return rank->mover.in_flight() > 0;
         });
     if (early) RAD_TRY(rad_event_sync(step_end_));
     issue_what_.store(early ? kIssueEarlyModel : kIssueModel, std::memory_order_release);
