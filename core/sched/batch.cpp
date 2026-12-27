@@ -276,6 +276,10 @@ int BatchBuilder::alloc_set(Set& s, const std::vector<KVGroupInfo>& groups) {
         o.seqs.reserve((size_t)max_seqs_);   /* a build fills it without allocating */
         o.seq_ctx.clear();
         o.seq_ctx.reserve((size_t)max_seqs_);
+        /* Every output slot can publish one host pointer per derived buffer.
+         * Reserve all slots here, including those reached only after warmup. */
+        o.derived_host.clear();
+        o.derived_host.reserve(derived_.size());
         o.has_seqs = false;
     }
     pitch_.assign(s.groups.size(), 1);
