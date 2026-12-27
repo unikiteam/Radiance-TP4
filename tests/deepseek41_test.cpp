@@ -1207,9 +1207,8 @@ TEST(ds41_step_trim_defaults_to_all_bits_and_each_changes_only_its_own_ops) {
 }
 
 /* The seven settings our TP4 speed gates ran with are the plugin defaults after this change:
- * RADIANCE_DS41_STEP_TRIM=7, AR_PCN4=1, DEDUP_Q=1, QKV_MULTI=1, COUPLE_QTEMP=0.95 and DSPARK_CAND=32
- * turn on with nothing in the environment; RADIANCE_DS41_CHAIN stays opt-in. Every variable still
- * wins when set, and each of the six defaults has an explicit off value. */
+ * RADIANCE_DS41_STEP_TRIM=7, AR_PCN4=1, DEDUP_Q=1, QKV_MULTI=1, COUPLE_QTEMP=0.95, DSPARK_CAND=32
+ * and RADIANCE_DS41_CHAIN turn on with nothing in the environment. Every explicit setting wins. */
 namespace {
 
 /* Saves and clears the seven speed variables so each case starts with none set, and restores them
@@ -1410,7 +1409,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             REQUIRE(r.has_couple);
             CHECK(std::fabs(r.op_qtemp - 0.95) < 1e-12);
             CHECK_EQ(notes_matching(r, "DS41 speed settings:"), 1);
-            CHECK(note_has(r, "DS41 speed settings: chain off"));
+            CHECK(note_has(r, "DS41 speed settings: chain on"));
             CHECK(note_has(r, "step_trim 7"));
             CHECK(note_has(r, "ar_pcn4 on"));
             CHECK(note_has(r, "dedup_q on"));
@@ -1455,8 +1454,8 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(note_has(r, "DS41 speed settings: chain on"));
         }
     }
-    /* Since 2.10.0 the probe asks for chaining always (upstream's form). RADIANCE_DS41_CHAIN=1 now
-     * only opts in the rows deepseek41 shares with other plugins (r4d_rows.cpp kChainedDs41Shared). */
+    /* The probe always asks for chaining. RADIANCE_DS41_CHAIN=0 opts out the rows
+     * deepseek41 shares with other plugins (r4d_rows.cpp kChainedDs41Shared). */
     {
         SpeedEnv env;
         Ds41Meta dm(2);
@@ -2384,10 +2383,17 @@ TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
         CHECK_EQ(h->issued_cast, 0);
         CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
     }
-    /* Golden hashes updated for v2.12.0 rebase (d.tokens read on dflash_couple_propose +
-     * optional fused ops): a bf16 or int8 head's graph is unaffected by the IQ8R head path. */
-    CHECK_EQ(plain->graph, (uint64_t)0x5cac012bdca6d0feULL);
-    CHECK_EQ(i8->graph, (uint64_t)0xfb807c919b41db98ULL);
+    /* Wave 3 widened the multi-GEMM activation buffers from 16 to 64 rows. Resetting
+     * just these six extents to 16 reproduces both previous graph fingerprints. */
+    for (const HeadDecl* h : { plain.get(), i8.get() }) {
+        for (const char* name : { "qm_q8_d", "qm_s8_d", "qm_q8_ql", "qm_s8_ql", "qm_q8_oa", "qm_s8_oa" }) {
+            const RecBuf* buf = find_b(h->b, name);
+            REQUIRE(buf != nullptr);
+            CHECK_EQ(buf->d.shape[0], 64);
+        }
+    }
+    CHECK_EQ(plain->graph, (uint64_t)0x7a4178b129afd5deULL);
+    CHECK_EQ(i8->graph, (uint64_t)0x7991652f6702d8f8ULL);
     std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
                  (unsigned long long)plain->graph, (unsigned long long)i8->graph,
                  (unsigned long long)q->graph);
