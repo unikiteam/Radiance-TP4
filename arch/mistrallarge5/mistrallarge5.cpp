@@ -1174,7 +1174,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
+    /* The opt-in shared Nano mirror has one 528-byte layout across the trunk
+     * and drafter, as in the original TP4 profile. Resolve this before counting
+     * streamed layers. Other profiles honor the checkpoint's separate BF16 MTP. */
+    const char* mirror = std::getenv("RAD_NEMO_SHARED_MIRROR");
+    const bool shared_fp8 = mirror && !std::strcmp(mirror, "1") && world == 4 &&
+                            g.wire_exact && g.kv_resident > 0 && m.sdsa_cfg.fp8_kv &&
+                            s.idx_heads == Sdsa::kIdxHeads && s.mtp_idx_heads == Sdsa::kIdxHeads;
+    if (s.mtp_kv_bf16 && !shared_fp8) m.mtp_sdsa_cfg.fp8_kv = false;
+    if (s.mtp_kv_bf16 && shared_fp8 && m.want_mtp && !ctx->rank && !ctx->shape_probe)
+        std::fprintf(stderr, "mistrallarge5: TP4 shared mirror uses FP8-DS for the MTP "
+                             "core in place of the checkpoint's BF16 setting\n");
     /* The streamed core group's free-ring ceiling (Geom::kv_stream_layers, core/kvstream/plan.h's
      * kv_resolve_declare): the layers bound to the core the engine will choose. A bf16 core is
      * wider than the 528-byte FP8 core, so MTP joins the trunk count only when it shares it; when

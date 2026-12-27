@@ -904,6 +904,49 @@ TEST(mistrallarge5_declares_and_steps_the_mtp_head) {
         }
 }
 
+TEST(mistrallarge5_tp4_shared_mirror_keeps_the_native_mtp_in_the_fp8_group) {
+    struct Env {
+        const char* key;
+        std::string value;
+        bool had;
+        Env(const char* k, const char* v) : key(k), had(std::getenv(k) != nullptr) {
+            if (had) value = std::getenv(k);
+            setenv(key, v, 1);
+        }
+        ~Env() {
+            if (had) setenv(key, value.c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+    Env mirror("RAD_NEMO_SHARED_MIRROR", "1"), stripe("RAD_NEMO_INDEX_SHARD", "1"),
+        distributed("RAD_NEMO_DISTRIBUTED", "0");
+    Chonk f;
+    f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        ctx.max_spec = 2;
+        ctx.max_ctx = 262144;
+        ctx.max_tok = 2048;
+        ctx.max_seqs = 48;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.kv_resident_blocks = 49152;
+        ctx.kv_host_tokens = 12582912;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[rank];
+        REQUIRE(m.have_mtp);
+        CHECK(m.mtp_sdsa_cfg.fp8_kv);
+        CHECK_EQ(m.g.kv_stream_layers, m.s.n_sdsa + 1);
+        CHECK_EQ(count_ops(b, "kv_store_streamed"), m.s.n_sdsa + 1);
+        CHECK_EQ(count_ops(b, "kv_store_fp8ds"), m.s.n_sdsa + 1);
+        int core = 0;
+        for (const RecKV& k : b.kv_groups)
+            if (k.name.find("kv_sdsa_core") != std::string::npos) ++core;
+        CHECK_EQ(core, 1);
+    }
+}
+
 /* When the checkpoint specifies dsa.fp8_kv_cache=1 and mtp.dsa.fp8_kv_cache=0, serving with
  * --kv-cache-dtype fp8 keeps the MTP head's SDSA core cache in BF16 in its own core KV group
  * while sharing the FP8 indexer group. */
@@ -1239,8 +1282,16 @@ TEST(mistrallarge5_reads_flash_schedule_and_declares_sequential_mtp) {
             auto v   = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() },
                                   rank, world);
             CHECK_PASSES(b, v);
-            /* Sequential MTP gathers hidden + r1 only (2 gather_rows, no x0 select). */
-            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gather_rows"), 2);
+            /* The pruned history gathers the previous hidden rows, the proposal
+             * queries and the matching x0 residuals. The join runs on two rows. */
+            const auto& m = *mistrallarge5::models[rank];
+            std::vector<rad_op> gathers;
+            for (const auto& issue : v[1]->issues) {
+                const RecOp* o = b.op_of(issue.op);
+                if (o && o->op == "gather_rows") gathers.push_back(issue.op);
+            }
+            const std::vector<rad_op> expected{m.mtp.op_prev, m.mtp_sdsa.op_sel_q, m.mtp.op_sel_x};
+            CHECK(gathers == expected);
         }
 }
 
