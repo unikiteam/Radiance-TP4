@@ -41,4 +41,17 @@ python3 tools/tp4/bench.py --model MODEL --base-url http://127.0.0.1:8000/v1 \
 | `peak_overlapping_streams` | Largest number of response streams between their first text delta and `[DONE]`. Buffered responses and paused requests can overlap. **Only server-side measurements can establish simultaneous GPU decode.** |
 | `cached_tokens`, `reasoning_tokens` | Usage details reported by the server, or `null` if unavailable. The aggregate cache count is unknown if any client lacks a count. |
 
-The JSON contains measurements and hashes of synthetic user messages. It omits generated text, chain of thought, credentials and the server URL. The [historical comparisons](../../docs/tp4/benchmarks.md) used different prompt generators and additional server instrumentation. Compare new runs against a new baseline using the same client.
+The JSON contains measurements and hashes of the synthetic prompts, content and reasoning text. It omits generated text, chain of thought, credentials and the server URL. The [historical comparisons](../../docs/tp4/benchmarks.md) used different prompt generators and additional server instrumentation. Compare new runs against a new baseline using the same client.
+
+## Comparing speculative decoding
+
+Choose a positive `--temperature` to sample with a deterministic seed per prompt.
+Use the default analysis task alongside `--task copy` for repeated suffixes.
+The longest gap between nonempty text events is `max_stream_gap_s`. An event
+can include more than one token. A single event has no measurable gap.
+
+On an isolated Radiance server, `--radiance-metrics` reads `/metrics` immediately
+before and after each timed burst and reports differences in `summary.engine`.
+Match the served model name exactly. Counter differences include other users
+of the same model if any are present. A zero denominator omits that acceptance
+ratio. Compare the [NemoChonk trials](nemo/README.md) using the same inputs.

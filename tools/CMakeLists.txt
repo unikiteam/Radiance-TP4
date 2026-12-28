@@ -140,3 +140,8 @@ if(RAD_BUILD_TESTS)
                                                  ENABLE_EXPORTS ON
                                                  LINK_LIBRARY_OVERRIDE_rad_core WHOLE_ARCHIVE)
 endif()
+
+# Offline .rad vocabulary ranking. No GPU plugins or model initialization.
+add_executable(rad-draft-rank rad_draft_rank.cpp)
+target_link_libraries(rad-draft-rank PRIVATE rad_tool_shared rad_core)
+set_target_properties(rad-draft-rank PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

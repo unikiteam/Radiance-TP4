@@ -46,6 +46,8 @@ RADIANCE_LONG_TOKEN_BUDGET=4194304 RADIANCE_LONG_THRESHOLD=32768 RADIANCE_SHORT_
 
 The measured setup keeps the native BF16 trunk and MXFP4 experts with two speculative tokens. At 48 slots, the long-history budget admits sixteen full 262,144-token reservations. Smaller histories can run in the remaining slots. Four slots stay available to short traffic. Long requests wait when the budget is exhausted. The separate global queue limit still applies.
 
+For the next [opt-in Nano experiments](../../tools/tp4/nemo/README.md), use this profile as the control. The historical benchmark numbers exclude these changes.
+
 - `RADIANCE_DSA_ROW_SHARD=1` splits eligible prefill rows across four ranks while each retains the index.
 - `RADIANCE_NEMO_DECODE_ROWS=1` reuses the TP4 gather for multi-sequence decode with at least eight rows and an index width of 65,536 tokens or more.
 - `RADIANCE_NEMO_BS1=1` enables one-pass selection for eligible long, aligned TP4 prefill slices with one-token pages. The kernel checks page validity per token and returns physical IDs.
