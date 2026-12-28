@@ -1,6 +1,6 @@
 # Interactive TP4 profiles on Radiance 2.13
 
-These measurements include experimental kernels and settings beyond [the published 2.13 base](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189).
+The [launch settings](profiles.md) include the tuned Nano profile and the DeepSeek V1 profile. The [Nano experiment guide](../../tools/tp4/nemo/README.md) lists the controls and individual switches.
 
 Two four-card hosts ran the same synthetic workloads before and after the upgrade. Each has four Radeon AI PRO R9700s at 210 W per GPU with PCIe 4.0 ×16 links to the host. Both profiles use exact TP4 transfers, FP8 attention KV, 262,144 tokens per request, four reserved short-request slots and a 1,024-choice queue limit. The earlier capacity sweeps used different settings.
 
@@ -12,7 +12,7 @@ Each row in a version comparison represents one paired trial. The seeds match wi
 
 ### Nano production comparison
 
-We replayed all five workloads in the same order on the tuned 2.13 build (local revision `b011369a`). The table compares **2.10.1 → tuned 2.13**. All 27 prompts matched the earlier runs by SHA-256 and token count. Every request generated 512 tokens at temperature zero with low reasoning effort. We observed no cache hits or preemptions.
+We replayed all five workloads in the same order on the tuned 2.13 build ([revision `b011369a`](https://github.com/unikiteam/Radiance-TP4/commit/b011369a2b6819751fb46f42228d96603d018c2e)). The table compares **2.10.1 → tuned 2.13**. All 27 prompts matched the earlier runs by SHA-256 and token count. Every request generated 512 tokens at temperature zero with low reasoning effort. We observed no cache hits or preemptions.
 
 | Clients × input | Prefill | First token, last client | Decode | Output over whole run |
 | --- | ---: | ---: | ---: | ---: |

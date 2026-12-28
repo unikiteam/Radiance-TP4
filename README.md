@@ -27,7 +27,7 @@ Nano’s first token arrived in **23.0 seconds**, down from 73.7. We used the sa
 | Muse Glimmer 1.5 30B | 2,282 | 110.4 s | 66.4 | **2** | **124.8** |
 | DeepSeek V4.1 Flash | 5,374 | 46.9 s | 77.3 | **8** | **171.3** |
 
-Nano and DeepSeek use [experimental 2.13 builds](docs/tp4/interactive-213.md) that include patches beyond the [published engine](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189). Their [concurrent rates](docs/tp4/interactive-213.md#concurrent-long-histories) come from timed runs before the latest Nano changes. Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
+See the 2.13 launch settings for [Nano](docs/tp4/profiles.md#nemochonk-nano) and [DeepSeek](docs/tp4/profiles.md#deepseek-and-shared-prefixes). The [concurrent runs](docs/tp4/interactive-213.md#concurrent-long-histories) predate the latest Nano changes. Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
 
 [8k and 65k tests](docs/tp4/interactive-213.md) · [Full capacity benchmarks](docs/tp4/benchmarks.md#throughput-table-method) · [Capacity data (CSV)](docs/tp4/throughput.csv) · [Benchmark client](tools/tp4/README.md)
 

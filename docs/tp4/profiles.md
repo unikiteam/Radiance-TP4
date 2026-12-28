@@ -9,6 +9,7 @@ Build this checkout [from source](../../README.md#try-it-locally). Run the examp
 | YAML | API model | Cards | Slots | First experiment |
 | --- | --- | --- | ---: | --- |
 | [flash-next](../../configs/concurrency/flash-next.yaml) | `flash-next` | TP4 | 64 | Shared host mirror on vs off |
+| [nemo-interactive](../../configs/concurrency/nemo-interactive.yaml) | `nemo-nano` | TP4 | 48 | Tuned BF16 prefill and distributed key scoring |
 | [nemo-q8](../../configs/concurrency/nemo-q8.yaml) | `nemo-nano` | TP4 | 8 | Distributed scoring with a replicated index |
 | [nemo-capacity](../../configs/concurrency/nemo-capacity.yaml) | `nemo-nano` | TP4 | 32 | Shared core and sharded index |
 | [glimmer-tp4](../../configs/concurrency/glimmer-tp4.yaml) | `glimmer` | TP4 | 8 | DFlash2 with 15 drafts |
@@ -37,17 +38,19 @@ Choose the interactive profile for mixed traffic. The capacity and latency exper
 **Interactive profile** with a replicated index and shared FP8 mirror
 
 ```sh
-RAD_NEMO_INDEX_SHARD=0 RAD_NEMO_SHARED_MIRROR=1 RADIANCE_NEMO_WARM_KV=1 \
+ROCR_VISIBLE_DEVICES=0,1,2,3 RAD_NEMO_INDEX_SHARD=0 RAD_NEMO_SHARED_MIRROR=1 RADIANCE_NEMO_WARM_KV=1 \
 RADIANCE_DSA_ROW_SHARD=1 RADIANCE_NEMO_BS1=1 RADIANCE_KV_FREE_INDEX=1 \
-RADIANCE_NEMO_DECODE_ROWS=1 \
+RADIANCE_NEMO_DECODE_ROWS=1 RADIANCE_NEMO_BF16_PREFILL=2 RADIANCE_NEMO_STREAM_KEYS=1 \
 RADIANCE_LONG_TOKEN_BUDGET=4194304 RADIANCE_LONG_THRESHOLD=32768 RADIANCE_SHORT_SLOTS=4 \
   build/bin/radiance --config configs/concurrency/nemo-interactive.yaml
 ```
 
 The measured setup keeps the native BF16 trunk and MXFP4 experts with two speculative tokens. At 48 slots, the long-history budget admits sixteen full 262,144-token reservations. Smaller histories can run in the remaining slots. Four slots stay available to short traffic. Long requests wait when the budget is exhausted. The separate global queue limit still applies.
 
-For the next [opt-in Nano experiments](../../tools/tp4/nemo/README.md), use this profile as the control. The historical benchmark numbers exclude these changes.
+This command matches the [tuned 2.13 run](interactive-213.md#nano-production-comparison). To reproduce the earlier 2.13 control, omit `RADIANCE_NEMO_BF16_PREFILL` and `RADIANCE_NEMO_STREAM_KEYS` in a fresh shell. The [profile generator](../../tools/tp4/nemo/README.md) calls these configurations `m2-shared-ar-keys` and `m2`, respectively.
 
+- `RADIANCE_NEMO_BF16_PREFILL=2` overlaps the shared expert reduction with routed expert computation during eligible text prefill. Use the native BF16 trunk with MXFP4 experts and exact TP4 transfers.
+- `RADIANCE_NEMO_STREAM_KEYS=1` splits long-history scoring across the GPUs for one to three eligible sequences. Each GPU scores a quarter of the keys and contributes candidates to the final selection. The index stays replicated.
 - `RADIANCE_DSA_ROW_SHARD=1` splits eligible prefill rows across four ranks while each retains the index.
 - `RADIANCE_NEMO_DECODE_ROWS=1` reuses the TP4 gather for multi-sequence decode with at least eight rows and an index width of 65,536 tokens or more.
 - `RADIANCE_NEMO_BS1=1` enables one-pass selection for eligible long, aligned TP4 prefill slices with one-token pages. The kernel checks page validity per token and returns physical IDs.
