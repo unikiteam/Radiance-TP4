@@ -904,9 +904,10 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
     const auto* local_store = gpu.row("nemo_tp4_index_store");
     const auto* candidates = gpu.row(contiguous ? "nemo_tp4_key_candidates" : "nemo_tp4_candidates");
     const auto* merge = gpu.row(contiguous ? "nemo_tp4_key_merge" : "nemo_tp4_merge_plane");
+    const auto* stream_merge = gpu.row("nemo_tp4_stream_key_merge");
     const auto* score = gpu.row("dsa_token_score_fp8_h4");
     const auto* select = gpu.row("dsa_token_select_nemo_i32");
-    if (!store || !local_store || !candidates || !merge || !score || !select) {
+    if (!store || !local_store || !candidates || !merge || !score || !select || (contiguous && !stream_merge)) {
         report("Nano TP4", false, "missing row");
         return;
     }
@@ -993,7 +994,6 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
                   nullptr, 0, 0, 4) == RAD_OK;
     }
     for (int bs : {1, 16}) {
-        if (contiguous && bs != BS) continue;
         std::vector<int32_t> core(2*N/bs);
         std::iota(core.rbegin(), core.rend(), 0);
         for (int i = 0; i < BS / bs; ++i) core[N/bs + 2*BS/bs + i] = -1;
@@ -1009,15 +1009,18 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
         if (contiguous) {
             ids.put(zero(M*TOPK*4));
             len.put(zero(M*4));
-            ok &= run(merge, {gathered, tensor(dcore.p, RAD_I32, {2, pages}), pos, cu,
-                              tensor(ids.p, RAD_I32, {M, TOPK}), tensor(len.p, RAD_I32, {M})},
-                      {pint("M", 16)}, nullptr, 0, 0, 4) == RAD_OK;
+            std::vector<RadParam> merge_params{pint("M", 16)};
+            if (bs == 1) merge_params.push_back(pint("block_size", 1));
+            ok &= run(bs == 1 ? stream_merge : merge,
+                      {gathered, tensor(dcore.p, RAD_I32, {2, N/bs}), pos, cu,
+                       tensor(ids.p, RAD_I32, {M, TOPK}), tensor(len.p, RAD_I32, {M})},
+                      merge_params, nullptr, 0, 0, 4) == RAD_OK;
             ok &= expected == std::make_pair(ids.get(), len.get());
         } else {
             ok &= expected == choose(dmerged);
         }
     }
-    report(contiguous ? "Nano TP4 contiguous keys + direct merge" : "Nano TP4 cyclic index + exact top-k",
+    report(contiguous ? "Nano TP4 contiguous keys + direct merge (BS1/16)" : "Nano TP4 cyclic index + exact top-k",
            ok, fmt("ragged two-sequence batch, ties, missing pages, scratch=%d", int(split_scratch)));
 }
 

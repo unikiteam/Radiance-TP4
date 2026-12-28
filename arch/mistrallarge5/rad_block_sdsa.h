@@ -111,7 +111,7 @@ struct Sdsa {
     };
 
     /* TP4 row-sharded DSA score+select prefill (opt-out: RADIANCE_DSA_ROW_SHARD=0).
-     * Runs are multiples of 4 rows so i32/f32 gathers of [R, kTopk] and [R] are 16B-aligned. */
+     * Prefill runs are multiples of 4 rows so i32/f32 gathers of [R, kTopk] and [R] are 16B-aligned. */
     static constexpr int64_t kRowShardMin = 128;
     static bool row_shard_enabled() {
         const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
@@ -123,6 +123,7 @@ struct Sdsa {
     struct Wire {
         // Opt-in TP4 scratch. Keep each rank's pages, slots and heat maps independent.
         bool striped = false, shared = false, distributed = false, decode_rows = false;
+        bool mtp_rows = false, balanced_rows = false, stream_keys = false;
         rad_buf row_slots = 0, row_lengths = 0, row_cu = 0;
         rad_buf local_map = 0, local_len = 0, logical_bt = 0, pairs = 0, gathered = 0;
         rad_buf marker = 0, publication = 0;
@@ -139,6 +140,7 @@ struct Sdsa {
         rad_buf slots = 0;   /* [pad_T, 2048]  selected core-cache slots, -1 padded */
         rad_buf length = 0;  /* [pad_T] */
         rad_buf slots_part = 0, len_part = 0; /* TP4 row-shard per-rank slices before all_gather */
+        rad_buf lengths4 = 0, lengths8 = 0; /* [4 ranks, padded lengths per rank] */
         rad_buf cu_step = 0, cu_part = 0, row_iota = 0; /* sliced/sharded scoring's shifted cu_seqlens */
         ActQ    attn{};      /* [T, local_q] attention output */
     };
@@ -164,6 +166,7 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_gather_slots = 0, op_gather_len = 0;
+    rad_op op_pack2 = 0, op_pack6 = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0, op_row_iota = 0, op_cu_sub = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
@@ -240,6 +243,19 @@ struct Sdsa {
                                g.world == 4 && T >= kRowShardMin && row_shard_enabled() &&
                                rad_op_declared(b, "all_gather");
         w->decode_rows = row_shard && w->shared && enabled("RADIANCE_NEMO_DECODE_ROWS");
+        w->mtp_rows = w->decode_rows && enabled("RADIANCE_NEMO_MTP_ROWS");
+        w->balanced_rows = w->decode_rows && enabled("RADIANCE_NEMO_BALANCED_ROWS");
+        /* A separate merge row makes opting in against an old kernel plugin fail
+         * at declaration, before a one-token table can reach a 16-token merge. */
+        w->stream_keys = enabled("RADIANCE_NEMO_STREAM_KEYS");
+        if (w->stream_keys && (!w->shared || w->striped || w->distributed ||
+            sc_rows < kDecodeRows || !rad_op_declared(b, "all_gather") ||
+            !rad_op_declared(b, "nemo_tp4_key_candidates") ||
+            !rad_op_declared(b, "nemo_tp4_stream_key_merge"))) {
+            std::fprintf(stderr, "mistrallarge5: TP4 stream keys need a shared FP8 mirror, "
+                                 "replicated index and one-token key merge support\n");
+            return RAD_E_UNSUPPORTED;
+        }
         const int64_t shard_part = row_shard ? shard_run_rows(T) : 0;
         const int64_t pad_T = row_shard ? 4 * shard_part : T;
         if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 || sc_rows != kPrefillRows)) {
@@ -267,7 +283,7 @@ struct Sdsa {
                 !rad_op_declared(b, "nemo_tp4_candidates") ||
                 !rad_op_declared(b, "nemo_tp4_merge_plane")) return RAD_E_UNSUPPORTED;
         }
-        if (w->striped || w->distributed) {
+        if (w->striped || w->distributed || w->stream_keys) {
             const int64_t rows = w->striped ? sc_rows : kDecodeRows;
             const int64_t pages = sc_cols / kKvBlock / (w->striped ? 1 : 4);
             w->local_map = decl_b(b, nm.f("sdsa.local_map"), RAD_I32, { w->striped ? T : rows });
@@ -297,6 +313,11 @@ struct Sdsa {
             w->slots_part = decl_b(b, nm.f("sdsa.slots_part"), RAD_I32, { shard_part, kTopk });
             w->len_part   = decl_b(b, nm.f("sdsa.len_part"),   RAD_I32, { shard_part });
             if (!w->slots_part || !w->len_part) return RAD_E_INVAL;
+            if (w->balanced_rows) {
+                w->lengths4 = decl_b(b, nm.f("sdsa.lengths4"), RAD_I32, { 4, 4 });
+                w->lengths8 = decl_b(b, nm.f("sdsa.lengths8"), RAD_I32, { 4, 8 });
+                if (!w->lengths4 || !w->lengths8) return RAD_E_INVAL;
+            }
         }
         /* Declared at every max_tok when there are several sequences, so the graph does not depend
          * on the arena level; only a step taller than the score plane issues them (step). */
@@ -631,7 +652,7 @@ struct Sdsa {
             if (!op_row_score || !op_row_select || !op_row_ids || !op_row_len) return RAD_E_INVAL;
             if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_row_score, RAD_BUFS(w.cu_part)));
         }
-        if (w.striped || w.distributed) {
+        if (w.striped || w.distributed || w.stream_keys) {
             const int64_t rows = w.striped ? score_rows : kDecodeRows;
             op_candidates = rw(b, RAD_OP(b, w.striped ? "nemo_tp4_candidates" : "nemo_tp4_key_candidates",
                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("stripe", g.rank)), RAD_NOWEIGHTS),
@@ -642,6 +663,10 @@ struct Sdsa {
             if (w.striped) {
                 op_merge = rw(b, RAD_OP(b, "nemo_tp4_merge_plane",
                     RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS), { w.gathered }, { w.scores });
+            } else if (w.stream_keys) {
+                op_merge = rw(b, RAD_OP(b, "nemo_tp4_stream_key_merge",
+                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("block_size", core_bs)),
+                    RAD_NOWEIGHTS), { w.gathered }, { w.slots, w.length });
             } else {
                 op_merge = rw(b, RAD_OP(b, "nemo_tp4_key_merge",
                     RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS), { w.gathered }, { w.slots, w.length });
@@ -649,11 +674,11 @@ struct Sdsa {
             if (!op_candidates || !op_gather || !op_merge) return RAD_E_INVAL;
             if (multi_chunk) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(w.cu_part)));
-                if (w.distributed) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(w.cu_part)));
+                if (w.distributed || w.stream_keys) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(w.cu_part)));
             }
             if (prune) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(pos_pruned)));
-                if (w.distributed) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(pos_pruned)));
+                if (w.distributed || w.stream_keys) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(pos_pruned)));
             }
         }
         if (!w.striped) {
@@ -694,7 +719,7 @@ struct Sdsa {
             const rad_op gs = rad_decl_op_optional(
                 b, "all_gather",
                 RAD_PARAMS(RAD_INT("world_size", g.world),
-                           RAD_RANGE("numel", 4 * kTopk, part * kTopk),
+                           RAD_RANGE("numel", (w.balanced_rows ? 2 : 4) * kTopk, part * kTopk),
                            RAD_STR("dtype", "f32")),
                 nullptr, 0);
             const rad_op gl = rad_decl_op_optional(
@@ -707,6 +732,12 @@ struct Sdsa {
                 op_gather_slots = rw(b, gs, { w.slots_part }, { w.slots });
                 op_gather_len   = rw(b, gl, { w.len_part }, { w.length });
                 RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.len_part)));
+                if (w.balanced_rows) {
+                    RAD_ARCH_TRY(rad_op_writes(b, gl, RAD_BUFS(w.lengths4, w.lengths8)));
+                    op_pack2 = cast_op(b, 4, 2, "i32", "i32", w.lengths4, w.length);
+                    op_pack6 = cast_op(b, 4, 6, "i32", "i32", w.lengths8, w.length);
+                    if (!op_pack2 || !op_pack6) return RAD_E_INVAL;
+                }
             }
         }
 
@@ -833,8 +864,37 @@ struct Sdsa {
         }
     }
 
+    /* Eight clients issue 8 one-row drafts and 24 three-row verifies with MTP2.
+     * Each 2048-id slot row already satisfies the 16-byte gather alignment. Pad
+     * only the lengths, then compact the first 2 or 6 i32s per rank before resolve.
+     * Other buckets and all prefill use the original aligned runs. */
+    int64_t selection_rows(int64_t rows, bool decode) const {
+        if (w.balanced_rows && decode && (rows == 8 || rows == 24)) return rows / 4;
+        return shard_run_rows(rows);
+    }
+
+    void gather_selection(RadCtx* ctx, int64_t R) const {
+        RAD_ISSUE_N(ctx, op_gather_slots, R * kTopk, brows(w.slots_part, R),
+                    brows(w.slots, 4 * R));
+        if (R == 2 || R == 6) {
+            const rad_buf tmp = R == 2 ? w.lengths4 : w.lengths8;
+            const int64_t padded = R + 2;
+            RAD_ISSUE_N(ctx, op_gather_len, padded, brows(w.len_part, padded), brows(tmp, 4));
+            RAD_ISSUE_N(ctx, R == 2 ? op_pack2 : op_pack6, 4,
+                        bcol(tmp, 0, R, 4), brows(w.length, 4 * R));
+        } else {
+            RAD_ISSUE_N(ctx, op_gather_len, R, brows(w.len_part, R), brows(w.length, 4 * R));
+        }
+    }
+
     bool split_keys(int64_t rows, int64_t cols) const {
         return w.distributed && rows <= kDecodeRows && cols >= 65536 && cols % 64 == 0;
+    }
+    /* Split the replicated index into equal quarters by 16-token pages. Only
+     * use this for thin batches: a large batch can shard by row more cheaply. */
+    bool split_stream_keys(int64_t rows, int64_t seqs, int64_t cols) const {
+        return w.stream_keys && seqs >= 1 && seqs <= 3 && rows >= 1 && rows <= kDecodeRows &&
+               cols >= 65536 && cols % (4 * kKvBlock) == 0;
     }
     bool split_rows(int64_t rows, int64_t cols) const {
         return w.distributed && rows == kPrefillRows && cols >= 16384;
@@ -856,7 +916,7 @@ struct Sdsa {
                     brows(w.local_map, rows), brows(w.local_len, rows),
                     bcol(w.logical_bt, 0, w.striped ? pages : pages / 4, seqs));
         RAD_ISSUE_N(ctx, op_gather, rows * 2 * kTopk, brows(w.pairs, rows), brows(w.gathered, 4 * rows));
-        if (w.distributed) {
+        if (w.distributed || w.stream_keys) {
             RAD_ISSUE_N(ctx, op_merge, rows, brows(w.gathered, 4 * rows),
                         praw2(cb->block_table, RAD_I32, seqs, cb->block_table_pitch), pos, cu,
                         brow_slice(w.slots, first, rows, kTopk), brow_slice(w.length, first, rows, 1));
@@ -919,7 +979,8 @@ struct Sdsa {
         /* A long multi-sequence decode/verify has few rows but reads a large, distinct
          * index for each sequence. Let TP4 reuse the existing row gathers for these rows.
          * Never change the single-request or prefill dispatch. */
-        const bool shard_decode = w.decode_rows && batch->phase == RAD_PHASE_DECODE &&
+        const bool split_stream = batch->phase == RAD_PHASE_DECODE && split_stream_keys(T, S, live_cols);
+        const bool shard_decode = !split_stream && w.decode_rows && batch->phase == RAD_PHASE_DECODE &&
                                   S > 1 && T >= 8 && live_cols >= 65536;
         const bool row_shard = op_gather_slots && op_gather_len && !take_all &&
                                (T >= kRowShardMin || shard_decode) &&
@@ -930,8 +991,8 @@ struct Sdsa {
         if (!store_core(ctx, cb, T, false)) return;
 
         if (row_shard) {
-            const int64_t R  = shard_run_rows(T);
-            /* Keep R lengths 16B aligned. At 8 or 24 rows a trailing rank may contain
+            const int64_t R = selection_rows(T, shard_decode);
+            /* When using the original padded runs a trailing rank may contain
              * only padding. It repeats an in-bounds slice to issue the same gathers,
              * whose rows beyond T are ignored by both the resolver and attention. */
             const int64_t first = (int64_t)g.rank * R;
@@ -983,9 +1044,7 @@ struct Sdsa {
                             brow_slice(w.slots_part, s0, sn, kTopk),
                             brow_slice(w.len_part, s0, sn, 1));
             }
-            RAD_ISSUE_N(ctx, op_gather_slots, R * kTopk, brows(w.slots_part, R),
-                        brows(w.slots, 4 * R));
-            RAD_ISSUE_N(ctx, op_gather_len, R, brows(w.len_part, R), brows(w.length, 4 * R));
+            gather_selection(ctx, R);
         } else {
             /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
             if (!take_all) {
@@ -1019,7 +1078,7 @@ struct Sdsa {
                 const int64_t pack_rows = std::min<int64_t>(T, std::min<int64_t>(cap_rows, l3_rows));
                 const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
                 const bool split_prefill = w.distributed && T >= kPrefillRows && live_cols >= 16384;
-                if ((w.striped && T <= score_rows) || split_keys(T, live_cols)) {
+                if ((w.striped && T <= score_rows) || split_keys(T, live_cols) || split_stream) {
                     key_select(ctx, cb, ib, 0, T, S, praw(batch->positions, RAD_I32, T),
                                    praw(batch->cu_seqlens, RAD_I32, S + 1));
                 } else if (split_rows(T, live_cols)) {
@@ -1166,7 +1225,7 @@ struct Sdsa {
         } else {
             RAD_ISSUE_N(ctx, op_gate, 1, bcol_at(w.kw, last, kIdxDim + idx_heads, kIdxDim, idx_heads, 1),
                         brows(w.gate, 1));
-            if (w.striped || split_keys(1, live_cols)) {
+            if (w.striped || split_keys(1, live_cols) || split_stream_keys(1, 1, live_cols)) {
                 key_select(ctx, cb, ib, 0, 1, 1, pos1, cu1);
             } else {
                 const RadOperand sc = brows(w.scores, live_cols);
@@ -1279,8 +1338,31 @@ struct Sdsa {
             RAD_ISSUE_N(ctx, op_select, S, RAD_NONE,
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
-        } else if (w.striped || split_keys(S, live_cols)) {
+        } else if (w.striped || split_keys(S, live_cols) || split_stream_keys(S, S, live_cols)) {
             key_select(ctx, cb, ib, 0, S, S, pos_s, cu_s);
+        } else if (w.mtp_rows && op_gather_slots && op_gather_len && S >= 8 && live_cols >= 65536) {
+            /* The proposal batch has exactly one row per sequence, in sequence order.
+             * Slice both tables by sequence, using each group's own pitch: streamed
+             * core pages hold one token and index pages hold sixteen. With local
+             * tables the original iota prefix is already the correct local cu. */
+            const int64_t R = selection_rows(S, true);
+            const int64_t first = (int64_t)g.rank * R;
+            const int64_t r0 = first < S ? first : S - R;
+            const int64_t rn = std::min(R, S - r0);
+            const RadOperand pos = brow_slice(pos_pruned, r0, rn, 1);
+            const RadOperand cu = brows(w.cu_part, rn + 1);
+            const RadOperand sc = brows(w.scores, rn * live_cols);
+            RAD_ISSUE_N(ctx, op_score, rn,
+                        brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
+                        brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
+                        brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
+                        praw2(ib->block_table + r0 * ib->block_table_pitch,
+                              RAD_I32, rn, ib->block_table_pitch), pos, cu, sc, RAD_NONE);
+            RAD_ISSUE_N(ctx, op_select, rn, sc,
+                        praw2(cb->block_table + r0 * cb->block_table_pitch,
+                              RAD_I32, rn, cb->block_table_pitch), pos, cu,
+                        brows(w.slots_part, rn), brows(w.len_part, rn));
+            gather_selection(ctx, R);
         } else {
             const RadOperand sc = brows(w.scores, S * live_cols);
             RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * idx_heads), brows(w.iqs, S * idx_heads),

@@ -192,9 +192,12 @@ extern "C" int r4d_rad_nemo_tp4_key_merge(const RadArgs* a, RadStream s) {
     const auto &pairs = a->t[0], &bt = a->t[1], &pos = a->t[2], &cu = a->t[3],
                &slots = a->t[4], &length = a->t[5];
     const long rows = pos.shape[0], seqs = bt.shape[0], pages = bt.shape[1];
-    if (a->world_size != kRanks || a->rank < 0 || a->rank >= kRanks ||
+    // The resident row uses 16-token pages. The separate streamed row supplies an
+    // explicit unit page size: its selected IDs are host blocks, resolved later.
+    const long bs = (long)r4d_geti_or(a, "block_size", kPage);
+    if ((bs != kPage && bs != 1) || a->world_size != kRanks || a->rank < 0 || a->rank >= kRanks ||
         rows < 1 || rows > 16 || rows > r4d_geti_or(a, "M", 0) || !packed_pairs(pairs, rows*kRanks) ||
-        seqs < 1 || seqs > 65535 || pages < 1 || pages > kCtx/kPage || pages % kRanks ||
+        seqs < 1 || seqs > 65535 || pages < 1 || pages > kCtx/bs || pages % (kRanks * kPage / bs) ||
         !is_i32(&bt) || bt.rank != 2 || bt.stride[1] != 1 || bt.stride[0] < pages ||
         !i32_vector(pos, rows) || !i32_vector(cu, seqs + 1) || !i32_vector(length, rows) ||
         !is_i32(&slots) || slots.rank != 2 || slots.shape[0] != rows || slots.shape[1] != kK ||
@@ -203,7 +206,7 @@ extern "C" int r4d_rad_nemo_tp4_key_merge(const RadArgs* a, RadStream s) {
     return R4D_EMIT(s, dsa_token_select_kernel<true>, dim3((unsigned)rows), dim3(kSelThreads),
                     n * sizeof(uint32_t), (const float*)pairs.data, (const int32_t*)bt.data,
                     (const int32_t*)pos.data, (const int32_t*)cu.data, (int32_t*)slots.data,
-                    (int32_t*)length.data, (int)rows, (int)pages, kPage, kK, 0, (int)seqs, n,
+                    (int32_t*)length.data, (int)rows, (int)pages, (int)bs, kK, 0, (int)seqs, n,
                     (long)pairs.stride[0], (long)bt.stride[0], 1L, (long)slots.stride[0], 1L, 1L, 1L, n);
 }
 

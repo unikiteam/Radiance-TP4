@@ -4,6 +4,7 @@
  * ops are tests/ref_test.cpp's (sdsa_layer_*). */
 #include "arch_fakes.h"
 #include "plugin_loader.h"
+#include "rad_op_schemas.h"
 
 #include "../arch/mistrallarge5/rad_block_sdsa.h"
 
@@ -679,7 +680,19 @@ struct Tp4Options {
     const char* decode = "RADIANCE_NEMO_DECODE_ROWS";
     bool had_decode = std::getenv(decode);
     std::string old_decode = had_decode ? std::getenv(decode) : "";
+    const char* mtp_rows = "RADIANCE_NEMO_MTP_ROWS";
+    bool had_mtp_rows = std::getenv(mtp_rows);
+    std::string old_mtp_rows = had_mtp_rows ? std::getenv(mtp_rows) : "";
+    const char* balanced = "RADIANCE_NEMO_BALANCED_ROWS";
+    bool had_balanced = std::getenv(balanced);
+    std::string old_balanced = had_balanced ? std::getenv(balanced) : "";
+    const char* stream_keys = "RADIANCE_NEMO_STREAM_KEYS";
+    bool had_stream_keys = std::getenv(stream_keys);
+    std::string old_stream_keys = had_stream_keys ? std::getenv(stream_keys) : "";
     Tp4Options(bool stripe, bool share, bool split = false) {
+        unsetenv(stream_keys);
+        unsetenv(balanced);
+        unsetenv(mtp_rows);
         unsetenv(decode);
         unsetenv(rows);  // Exercise the TP4 Lab default alongside the explicit Nano modes.
         setenv(distributed, split ? "1" : "0", 1);
@@ -687,6 +700,12 @@ struct Tp4Options {
         setenv(mirror, share ? "1" : "0", 1);
     }
     ~Tp4Options() {
+        if (had_stream_keys) setenv(stream_keys, old_stream_keys.c_str(), 1);
+        else unsetenv(stream_keys);
+        if (had_balanced) setenv(balanced, old_balanced.c_str(), 1);
+        else unsetenv(balanced);
+        if (had_mtp_rows) setenv(mtp_rows, old_mtp_rows.c_str(), 1);
+        else unsetenv(mtp_rows);
         if (had_decode) setenv(decode, old_decode.c_str(), 1);
         else unsetenv(decode);
         if (had_rows) setenv(rows, old_rows.c_str(), 1);
@@ -720,6 +739,32 @@ TEST(nemo_tp4_row_sharding_gathers_padded_prefill_only_with_a_replicated_index) 
     }
 }
 
+/* A gathered slot row is always aligned. Only the lengths need padding, which
+ * the strided i32 copy must strip before the resolver sees the vector. */
+static void check_row_gather(const Sdsa& b, const RecIssue& issue, int R, bool balanced) {
+    const auto& a = issue.opd;
+    if (issue.op == b.op_gather_slots) {
+        CHECK_EQ(issue.n, R * Sdsa::kTopk);
+        CHECK_EQ(a[1].rows, 4 * R);
+        CHECK_EQ(a[1].handle, b.w.slots);
+    } else if (issue.op == b.op_gather_len) {
+        CHECK_EQ(issue.n, balanced ? R + 2 : R);
+        CHECK_EQ(issue.n % 4, 0);
+        CHECK_EQ(a[0].rows, issue.n);
+        CHECK_EQ(a[1].rows, balanced ? 4 : 4 * R);
+        CHECK_EQ(a[1].handle, balanced ? (R == 2 ? b.w.lengths4 : b.w.lengths8) : b.w.length);
+    } else {
+        CHECK(balanced);
+        CHECK_EQ(issue.op, R == 2 ? b.op_pack2 : b.op_pack6);
+        CHECK_EQ(issue.n, 4);
+        CHECK_EQ(a[0].handle, R == 2 ? b.w.lengths4 : b.w.lengths8);
+        CHECK_EQ(a[0].rows, 4);
+        CHECK_EQ(a[0].cols, R);
+        CHECK_EQ(a[1].handle, b.w.length);
+        CHECK_EQ(a[1].rows, 4 * R);
+    }
+}
+
 TEST(nemo_tp4_decode_rows_gathers_only_long_queries_before_resolve) {
     for (int rank = 0; rank < 4; ++rank) {
         Tp4Options options(false, true);
@@ -728,7 +773,9 @@ TEST(nemo_tp4_decode_rows_gathers_only_long_queries_before_resolve) {
         g.kv_host_tokens = 262144;
         Sdsa::Config cfg{};
         cfg.fp8_kv = true;
-        for (bool enabled : {false, true}) {
+        for (int mode : {0, 1, 2}) {
+            const bool enabled = mode > 0;
+            setenv(options.balanced, mode == 2 ? "1" : "0", 1);
             setenv(options.decode, enabled ? "1" : "0", 1);
             auto x = build(g, false, cfg);
             REQUIRE(x);
@@ -757,7 +804,8 @@ TEST(nemo_tp4_decode_rows_gathers_only_long_queries_before_resolve) {
                 CHECK_LINT(x->b, &c);
                 check_schemas(x->b, c);
                 const bool split = enabled && rows >= 8;
-                const int R = split ? Sdsa::shard_run_rows(rows) : rows;
+                const bool balanced = mode == 2 && (rows == 8 || rows == 24);
+                const int R = balanced ? rows / 4 : split ? Sdsa::shard_run_rows(rows) : rows;
                 const int start = !split ? 0 : rank * R < rows ? rank * R : rows - R;
                 const int local = std::min(R, rows - start);
                 int scores = 0, selects = 0, gathers = 0, resolves = 0, attns = 0;
@@ -772,11 +820,14 @@ TEST(nemo_tp4_decode_rows_gathers_only_long_queries_before_resolve) {
                         ++selects;
                     } else if (issue.op == b.op_gather_slots || issue.op == b.op_gather_len) {
                         CHECK_EQ(selects, 1);
-                        CHECK_EQ(issue.n, issue.op == b.op_gather_slots ? R * Sdsa::kTopk : R);
-                        CHECK_EQ(issue.opd[1].rows, 4 * R);
+                        check_row_gather(b, issue, R, balanced);
+                        ++gathers;
+                    } else if (issue.op == b.op_pack2 || issue.op == b.op_pack6) {
+                        CHECK_EQ(gathers, 2);
+                        check_row_gather(b, issue, R, balanced);
                         ++gathers;
                     } else if (issue.op == b.op_resolve) {
-                        CHECK_EQ(gathers, split ? 2 : 0);
+                        CHECK_EQ(gathers, balanced ? 3 : split ? 2 : 0);
                         CHECK_EQ(issue.opd[0].rows, rows);
                         CHECK_EQ(issue.opd[1].rows, rows);
                         ++resolves;
@@ -979,6 +1030,223 @@ TEST(nemo_tp4_distributes_long_rows_and_keys_with_replicated_storage) {
             CHECK_EQ(count("dsa_token_score"), 2);
             CHECK_EQ(count("dsa_token_select"), 2);
         }
+    }
+}
+
+TEST(nemo_tp4_pruned_mtp_slices_both_tables_and_reassembles_proposals) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Tp4Options options(false, true);
+        Geom g = sdsa_geom(false, 4, rank, 4096, 262144);
+        g.max_seqs = 48;
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.prune_history = true;
+        for (int mode : {0, 1, 2, 3}) {
+            setenv(options.balanced, mode == 3 ? "1" : "0", 1);
+            setenv(options.decode, mode != 0 ? "1" : "0", 1);
+            setenv(options.mtp_rows, mode != 1 ? "1" : "0", 1);
+            auto x = build(g, false, cfg);
+            REQUIRE(x);
+            CHECK_EQ(x->w.mtp_rows, mode >= 2);
+            StreamRig rig;
+            rig.size_for(find_op(x->b, "kv_resolve"), 13);
+            for (int S : {7, 8, 9, 15, 16, 17, 24, 48}) {
+                for (int history : {4096, 65536}) {
+                    std::vector<int> qlens(S, 2);
+                    for (int j = 0; j < S; ++j) qlens[j] += j % 3;
+                    auto k = kit(x->b, {}, qlens, history);
+                    std::vector<std::vector<int32_t>> tables;
+                    set_group_pitches(*x, k.get(), tables);
+                    auto& core = k->kv[x->caches.core - 1];
+                    auto& index = k->kv[x->caches.index - 1];
+                    core.stream = &rig.st;
+                    k->b.draft_out_ids = k->dout.data();
+                    k->b.n_draft_out = S;
+                    k->b.draft_pass = -1;
+                    RadCtx c;
+                    c.b = &x->b;
+                    c.batch = &k->b;
+                    x->in.issue(&c, k->b.n_tok);
+                    auto& b = x->blk[0];
+                    REQUIRE(b.can_prune_history(&k->b));
+                    b.step_history_pruned(&c, &k->b);
+                    CHECK(c.step_fail.empty());
+                    CHECK_LINT(x->b, &c);
+                    check_schemas(x->b, c);
+                    const bool split = mode >= 2 && S >= 8 && history >= 65536;
+                    const bool balanced = split && mode == 3 && (S == 8 || S == 24);
+                    const int R = balanced ? S / 4 : split ? Sdsa::shard_run_rows(S) : S;
+                    const int start = !split ? 0 : rank * R < S ? rank * R : S - R;
+                    const int n = std::min(R, S - start);
+                    int scores = 0, selects = 0, gathers = 0, resolves = 0, attns = 0;
+                    for (const auto& issue : c.issues) {
+                        auto& a = issue.opd;
+                        if (issue.op == b.op_score) {
+                            CHECK_EQ(issue.n, n);
+                            CHECK_EQ(a[0].offset, start * Sdsa::kIdxHeads * Sdsa::kIdxDim);
+                            CHECK_EQ(a[1].offset, start * Sdsa::kIdxHeads);
+                            CHECK_EQ(a[2].offset, start * Sdsa::kIdxHeads);
+                            CHECK(a[4].raw == index.block_table + start * index.block_table_pitch);
+                            CHECK_EQ(a[4].rows, n);
+                            CHECK_EQ(a[5].offset, start);
+                            CHECK_EQ(a[5].rows, n);
+                            CHECK_EQ(a[6].rows, n + 1);
+                            CHECK_EQ(a[6].offset, 0);
+                            ++scores;
+                        } else if (issue.op == b.op_select) {
+                            CHECK_EQ(issue.n, n);
+                            CHECK(a[1].raw == core.block_table + start * core.block_table_pitch);
+                            CHECK_EQ(a[1].rows, n);
+                            CHECK_EQ(a[2].offset, start);
+                            CHECK_EQ(a[3].rows, n + 1);
+                            CHECK_EQ(a[4].handle, split ? x->w.slots_part : x->w.slots);
+                            CHECK_EQ(a[5].handle, split ? x->w.len_part : x->w.length);
+                            ++selects;
+                        } else if (issue.op == b.op_gather_slots || issue.op == b.op_gather_len) {
+                            CHECK_EQ(selects, 1);
+                            check_row_gather(b, issue, R, balanced);
+                            ++gathers;
+                        } else if (issue.op == b.op_pack2 || issue.op == b.op_pack6) {
+                            CHECK_EQ(gathers, 2);
+                            check_row_gather(b, issue, R, balanced);
+                            ++gathers;
+                        } else if (issue.op == b.op_resolve) {
+                            CHECK_EQ(gathers, balanced ? 3 : split ? 2 : 0);
+                            CHECK_EQ(a[0].rows, S);
+                            CHECK_EQ(a[1].rows, S);
+                            ++resolves;
+                        } else if (issue.op == b.op_attn) {
+                            CHECK_EQ(resolves, 1);
+                            CHECK_EQ(a[2].rows, S);
+                            CHECK_EQ(a[3].rows, S);
+                            ++attns;
+                        }
+                    }
+                    CHECK_EQ(scores, 1);
+                    CHECK_EQ(selects, 1);
+                    CHECK_EQ(attns, 1);
+                }
+            }
+        }
+    }
+}
+
+// The host fakes accept declared names directly. Real plugins find their rows by
+// binary search, so a misplaced entry can break the previous selector as well.
+TEST(nemo_tp4_selectors_are_discoverable_in_the_canonical_registry) {
+    for (const auto& schema : kRadOpSchemas)
+        CHECK(rad_op_schema_find(schema.op) == &schema);
+    for (const char* name : {"nemo_tp4_key_candidates", "nemo_tp4_key_merge",
+                             "nemo_tp4_merge_plane", "nemo_tp4_stream_key_merge"})
+        CHECK(rad_op_schema_find(name) != nullptr);
+}
+
+TEST(nemo_tp4_stream_keys_gathers_small_queries_and_merges_before_resolving) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Tp4Options options(false, true);
+        setenv(options.stream_keys, "1", 1);
+        setenv(options.decode, "1", 1);
+        setenv(options.mtp_rows, "1", 1);
+        setenv(options.balanced, "1", 1);
+        Geom g = sdsa_geom(false, 4, rank, 4096, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.prune_history = true;
+        auto x = build(g, false, cfg);
+        REQUIRE(x);
+        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_key_candidates"), "stripe"), rank);
+        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_stream_key_merge"), "block_size"), 1);
+        CHECK(!find_op(x->b, "nemo_tp4_key_merge"));
+        StreamRig rig;
+        rig.size_for(find_op(x->b, "kv_resolve"), 13);
+        for (int mode : {0, 1, 2}) { // decode/verify, MTP history, ordinary prefill
+            for (int S : {1, 2, 3, 4, 8}) {
+                for (int cols : {32768, 65536, 65552, 252032, 262144}) {
+                    auto k = kit(x->b, {}, std::vector<int>(S, 3), cols - 3);
+                    std::vector<std::vector<int32_t>> tables;
+                    set_group_pitches(*x, k.get(), tables);
+                    auto& core = k->kv[x->caches.core - 1];
+                    auto& index = k->kv[x->caches.index - 1];
+                    core.stream = &rig.st;
+                    RadCtx c;
+                    c.b = &x->b;
+                    c.batch = &k->b;
+                    x->in.issue(&c, k->b.n_tok);
+                    auto& block = x->blk[0];
+                    if (mode == 1) {
+                        k->b.draft_out_ids = k->dout.data();
+                        k->b.n_draft_out = S;
+                        k->b.draft_pass = -1;
+                        if (S == 1) block.step_history_tail1(&c, &k->b);
+                        else {
+                            REQUIRE(block.can_prune_history(&k->b));
+                            block.step_history_pruned(&c, &k->b);
+                        }
+                    } else {
+                        if (mode == 0) k->b.phase = RAD_PHASE_DECODE;
+                        block.step(&c, &k->b);
+                    }
+                    CHECK(c.step_fail.empty());
+                    CHECK_LINT(x->b, &c);
+                    check_schemas(x->b, c);
+                    const bool split = mode != 2 && S <= 3 && cols >= 65536 && cols % 64 == 0;
+                    const int rows = mode == 1 ? S : 3 * S;
+                    int candidates = 0, gathers = 0, merges = 0, resolves = 0;
+                    for (const auto& issue : c.issues) {
+                        const auto& a = issue.opd;
+                        if (issue.op == block.op_candidates) {
+                            CHECK_EQ(issue.n, rows);
+                            CHECK(a[4].raw == index.block_table);
+                            CHECK_EQ(a[4].cols, cols / 16);
+                            CHECK_EQ(a[7].rows, rows * (cols / 4));
+                            CHECK_EQ(a[11].cols, cols / 64);
+                            ++candidates;
+                        } else if (issue.op == block.op_gather) {
+                            CHECK_EQ(candidates, 1);
+                            CHECK_EQ(issue.n, rows * 2 * Sdsa::kTopk);
+                            CHECK_EQ(a[1].rows, 4 * rows);
+                            ++gathers;
+                        } else if (issue.op == block.op_merge) {
+                            CHECK_EQ(gathers, 1);
+                            CHECK_EQ(issue.n, rows);
+                            CHECK(a[1].raw == core.block_table);
+                            CHECK_EQ(a[1].cols, cols);
+                            CHECK_EQ(a[4].handle, x->w.slots);
+                            CHECK_EQ(a[5].handle, x->w.length);
+                            ++merges;
+                        } else if (issue.op == block.op_resolve) {
+                            CHECK_EQ(merges, split ? 1 : 0);
+                            CHECK_EQ(a[0].rows, rows);
+                            ++resolves;
+                        }
+                    }
+                    CHECK_EQ(candidates, split ? 1 : 0);
+                    CHECK_EQ(gathers, split ? 1 : 0);
+                    CHECK_EQ(resolves, 1);
+                }
+            }
+        }
+    }
+}
+
+TEST(nemo_tp4_stream_keys_rejects_incompatible_or_legacy_plugins) {
+    for (int mode : {0, 1, 2, 3}) {
+        Tp4Options options(mode == 0, mode != 1);
+        setenv(options.stream_keys, "1", 1);
+        Geom g = sdsa_geom(false, 4, 0, 4096, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Built x;
+        if (mode == 2) x.b.undeclared.insert("nemo_tp4_key_candidates");
+        if (mode == 3) x.b.undeclared.insert("nemo_tp4_stream_key_merge");
+        x.in = make_in(x.b, x.nm, g);
+        x.w.in = x.in.a;
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
+        CHECK_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w), RAD_E_UNSUPPORTED);
     }
 }
 
