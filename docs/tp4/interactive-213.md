@@ -1,10 +1,12 @@
 # Interactive TP4 profiles on Radiance 2.13
 
-Two four-card hosts ran the same synthetic workloads before and after the upgrade. Each has four Radeon AI PRO R9700s at 210 W per GPU with PCIe 4.0 ×16 links to the host. The GPU-side links report Gen5. Both profiles use exact TP4 transfers, FP8 attention KV, 262,144 tokens per request, four reserved short-request slots and a 1,024-choice queue limit. The earlier capacity sweeps used different settings.
+These measurements include experimental kernels and settings beyond [the published 2.13 base](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189).
 
-Rates are tokens per second. Each request generated 512 tokens. Single-request decode excludes time to first token. For concurrent requests, prefill is total input divided by time to the last first token. Decode is the combined rate while every stream was decoding at once. The last column includes all prefill and decode time. Prompt targets are 8,192, 65,536 and 252,000 tokens, with up to one token of template rounding. Both paired tables use uncached prompts. Neither server preempted a request.
+Two four-card hosts ran the same synthetic workloads before and after the upgrade. Each has four Radeon AI PRO R9700s at 210 W per GPU with PCIe 4.0 ×16 links to the host. Both profiles use exact TP4 transfers, FP8 attention KV, 262,144 tokens per request, four reserved short-request slots and a 1,024-choice queue limit. The earlier capacity sweeps used different settings.
 
-Each row represents one paired trial. The seeds match within each pair. The previous engines had been running for over a day. The 2.13 measurements started on freshly loaded engines, with functional checks before the timed runs. Changes include both software and configuration. Draft acceptance varies with the generated text.
+Rates are tokens per second. In the Nano and DeepSeek version comparisons, each request generated 512 tokens. Single-request decode excludes time to first token. For concurrent requests, prefill is total input divided by time to the last first token. Decode is the combined rate while every stream was decoding at once. “Output over whole run” divides generated tokens by total elapsed time, including prefill. Prompt targets are 8,192, 65,536 and 252,000 tokens, with up to one token of template rounding. Both paired tables use uncached prompts. Neither server preempted a request.
+
+Each row in the two version comparisons represents one paired trial. The seeds match within each pair. The previous engines had been running for over a day. The 2.13 measurements started on freshly loaded engines, with functional checks before the timed runs. Changes include both software and configuration. Draft acceptance varies with the generated text.
 
 ## NemoChonk Nano, native BF16 trunk with MXFP4 experts
 

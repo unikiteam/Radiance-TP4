@@ -24,7 +24,24 @@ Most cells are single passes. These are engineering measurements on synthetic tr
 
 ## Throughput table method
 
-The [README comparison](../../README.md#single-request-and-concurrent-throughput) shows the native BF16 trunk with MXFP4 experts for NemoChonk. The [22-run archive](throughput.csv) also retains three earlier mixed-checkpoint measurements. Each CSV row is a single burst. It records the total input count across all prompts, the output length per client and the longest first-token wait. For each displayed model and prompt size we chose the largest verified group with simultaneous decode, or the largest measured client batch for the Glimmer pool. A dash in the README means we did not record that combination. The largest observed group is a lower bound on capacity.
+The table below gives the historical single-request and batch results behind the [README comparison](../../README.md#single-request-and-concurrent-throughput). Rates are in tokens/s. Last TTFT is the longest wait for a first token. The [22-run archive](throughput.csv) also includes three earlier Nano trials with a mixed checkpoint. Here we show only the native BF16 trunk with MXFP4 experts.
+
+| Model | Input | 1× prefill | 1× decode | TTFT | Clients | Total prefill | Total decode | Last TTFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flash-Next | 8k | 6,962 | 189.5 | 1.18 s | **64** | 5,146 | **1,401.9** | 101.89 s |
+| Flash-Next | 252k | 6,452 | 163.1 | 39.06 s | **16** | 5,311 | **797.8** | 759.12 s |
+| NemoChonk Nano | 1k | 4,860 | 105.5 | 0.21 s | **32** | 1,608 | **1,106.6** | 20.40 s |
+| NemoChonk Nano | 8k | 5,701 | 102.6 | 1.44 s | **48** | 5,714 | **1,216.4** | 68.82 s |
+| NemoChonk Nano | 252k | 3,020 | 52.5 | 83.43 s | **48** | 2,737 | **552.5** | 4,419.31 s |
+| Glimmer 30B | 8k | 3,491 | 79.2 | 2.35 s | — | — | — | — |
+| Glimmer 30B | 252k | 2,282 | 66.4 | 110.44 s | **2** | 4,674 | **124.8**† | 107.83 s |
+| DeepSeek Flash | 768 | 1,926 | 144.2 | 0.40 s | **16** | 1,575 | **695.1** | 7.80 s |
+| DeepSeek Flash | 8k | 4,879 | 100.4 | 1.68 s | **32** | 3,455 | **587.9** | 75.88 s |
+| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | **30** | 2,294 | **189.4** | 3,295.89 s |
+
+A dash means no matching measurement. † Glimmer used two TP2 replicas. We summed their client rates because the sampler saw only one replica.
+
+We show the largest completed batch with simultaneous decode at each input length, or the largest measured client batch for the Glimmer pool. The largest observed group is a lower bound on capacity. The [newer interactive tests](interactive-213.md) used different builds and client counts for Nano and DeepSeek.
 
 - **Effective prefill** uses all input tokens divided by the last TTFT. This includes admission time and any overlapping generation. A larger batch can have lower effective prefill and higher total decode.
 - **Single-client decode** uses output tokens after the first divided by elapsed time from the first streamed reasoning or content token to completion. The CSV calls this `client`. On Flash-Next this gives 163.1 tok/s at 252k. Sampling only the steady decode phase of that same request gave 165.2 tok/s.
@@ -261,7 +278,7 @@ Sixteen clients delivered the highest end-to-end rate we measured. Twelve client
 
 ### DeepSeek V4.1 Flash V1, 252k input tokens per request
 
-We sent independent prompts to the same 16-slot server. Each request generated 8,192 tokens so that early requests could keep decoding while other prompts were processed. The single-request reference in the README used 512 output tokens, the same checkpoint interval and a smaller prefix cache. These are separate workloads.
+We sent independent prompts to the same 16-slot server. Each request generated 8,192 tokens so that early requests could keep decoding while other prompts were processed. The [single-request reference](#throughput-table-method) used 512 output tokens, the same checkpoint interval and a smaller prefix cache. These are separate workloads.
 
 | Arrivals | First TTFT | Last TTFT | Effective prefill | Peak decoders | Full overlap | Combined decode | End to end |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
