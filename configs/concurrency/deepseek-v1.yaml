@@ -1,4 +1,4 @@
-# DeepSeek V4.1 Flash V1, 256 GiB host RAM. See docs/tp4/profiles.md for the scheduler switches.
+# DeepSeek V4.1 Flash V1, 256 GiB host RAM. See docs/tp4/profiles.md for the matching switches.
 server:
   host: 127.0.0.1
   port: 8000
@@ -19,6 +19,7 @@ models:
     prefill-staging: "off"
     place-shadow-slots: 8
     place-turnover-floor: 8
+    expert-fast-adapt: true
     draft-expert-placement: auto
     embedding-placement: ram
     vision-tower-placement: ram
@@ -31,6 +32,7 @@ models:
     max-num-seqs: 16
     max-num-batched-tokens: 4096
     busy-prefill-chunk: 4096
+    prefill-interleave: 0
     checkpoint-interval: 32768
     checkpoint-draft-window: true
     checkpoint-slots: 192

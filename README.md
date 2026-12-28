@@ -6,11 +6,15 @@ With 252,000 input tokens per request, we measured **48 simultaneous NemoChonk d
 
 [Benchmarks](docs/tp4/benchmarks.md) · [Measurements (CSV)](docs/tp4/benchmarks.csv) · [Profiles and switches](docs/tp4/profiles.md) · [Benchmark client](tools/tp4/README.md) · [Upstream README](README-TP4-LAB.md)
 
-> **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/b4ce93488b69ee12ebeb63b8953541ff4298d0b9), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. GPU results come from earlier builds, including patched Radiance 2.10.1 for NemoChonk and 2.11.0 for DeepSeek. The combined 2.13 code still needs a four-card validation run. Build the engine and its plugins together.
+> **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/b4ce93488b69ee12ebeb63b8953541ff4298d0b9), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. We tested the [2.13 interactive profiles](docs/tp4/interactive-213.md) on two four-card hosts running NemoChonk Nano and DeepSeek V4.1 Flash. The maximum-capacity results below come from earlier builds. Build the engine and its plugins together.
+
+## Interactive serving on 2.13
+
+With 252,000 input tokens, the NemoChonk profile reached about **10,400 prefill tokens/s**, up from 3,420. DeepSeek Flash reached **5,374**, up from 5,051. See the [paired comparison](docs/tp4/interactive-213.md) for time to first token, decode rates, concurrency and the DeepSeek single-client tradeoff.
 
 ## Single request and concurrent throughput
 
-Each row compares a single request with the largest completed batch in which all clients decoded together at that input length (except †). All NemoChonk Nano results use the **native BF16 trunk with MXFP4 experts**. Rates are in **tokens/s**. TTFT is time to first token. **Last TTFT** is the longest wait in the batch.
+The following results come from earlier builds. Each row compares a single request with the largest completed batch in which all clients decoded together at that input length (except †). All NemoChonk Nano results use the **native BF16 trunk with MXFP4 experts**. Rates are in **tokens/s**. TTFT is time to first token. **Last TTFT** is the longest wait in the batch.
 
 | Model | Input | 1× prefill | 1× decode | TTFT | Clients | Total prefill | Total decode | Last TTFT |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

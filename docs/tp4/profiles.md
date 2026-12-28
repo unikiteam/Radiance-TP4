@@ -32,7 +32,25 @@ This targets the two-KV-head Flash-Next geometry on four equal attention ranks w
 
 ## NemoChonk Nano
 
-The two performance modes are independent experiments. Use exact TP4, four index heads and a 262,144-token maximum context. The renderer and GPU code use the same local-to-global token mapping.
+Choose the interactive profile for mixed traffic. The capacity and latency experiments below use different index layouts. Use exact TP4, four index heads and a 262,144-token maximum context. The renderer and GPU code use the same local-to-global token mapping.
+
+**Interactive profile** with a replicated index and shared FP8 mirror
+
+```sh
+RAD_NEMO_INDEX_SHARD=0 RAD_NEMO_SHARED_MIRROR=1 RADIANCE_NEMO_WARM_KV=1 \
+RADIANCE_DSA_ROW_SHARD=1 RADIANCE_NEMO_BS1=1 RADIANCE_KV_FREE_INDEX=1 \
+RADIANCE_NEMO_DECODE_ROWS=1 \
+RADIANCE_LONG_TOKEN_BUDGET=4194304 RADIANCE_LONG_THRESHOLD=32768 RADIANCE_SHORT_SLOTS=4 \
+  build/bin/radiance --config configs/concurrency/nemo-interactive.yaml
+```
+
+The measured setup keeps the native BF16 trunk and MXFP4 experts with two speculative tokens. At 48 slots, the long-history budget admits sixteen full 262,144-token reservations. Smaller histories can run in the remaining slots. Four slots stay available to short traffic. Long requests wait when the budget is exhausted. The separate global queue limit still applies.
+
+- `RADIANCE_DSA_ROW_SHARD=1` splits eligible prefill rows across four ranks while each retains the index.
+- `RADIANCE_NEMO_DECODE_ROWS=1` reuses the TP4 gather for multi-sequence decode with at least eight rows and an index width of 65,536 tokens or more.
+- `RADIANCE_NEMO_BS1=1` enables one-pass selection for eligible long, aligned TP4 prefill slices with one-token pages. The kernel checks page validity per token and returns physical IDs.
+- `RADIANCE_KV_FREE_INDEX=1` scans a large ring in tiles and assigns free slots in clock-hand order before evicting any resident block. It uses existing scratch space for small selections with 528-byte blocks. Other shapes retain the existing resolver.
+- On a GPU build, run `ctest --test-dir build -R '^(sdsa_device_test_bs1|kv_resolve_device_test_[01])$' --output-on-failure`. For the full-size ring add `--large` to the resolver test binary after the paths to libgeneric and libref. See the [measured comparison](interactive-213.md).
 
 **Latency experiment** with a resident core and replicated index
 
@@ -62,6 +80,8 @@ Use `glimmer-tp4.yaml` for the one-model control or `glimmer-pool.yaml` for a si
 The example uses [Pearcenator's **V1** Flash 1214 files](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/a6172de2f68768f8f8e53e359940e6ed6864fea9). Place the `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` checkpoint, `deepseek41-1214-minja.jinja` and `ds41-1214-live-expert-profile-43l.json` together under `/models/` with their original filenames. It targets a 256 GiB RAM machine with an 80 GiB host pool. The [TP4 Lab V2 preset](../../configs/tp4-ds41-256gib.yaml) references a different checkpoint. Keep the two separate when comparing runs.
 
 ```sh
+RADIANCE_LONG_TOKEN_BUDGET=2097152 RADIANCE_LONG_THRESHOLD=32768 RADIANCE_SHORT_SLOTS=4 \
+RADIANCE_DS41_PREFILL_PIPE=1 RADIANCE_DS41_BOUND_GATHER_AHEAD=0 RADIANCE_DS41_ENGRAM_ASYNC=0 \
 RADIANCE_DS41_CHAIN=1 RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1 \
 RADIANCE_DS41_CED_SKIP=1 RADIANCE_DS41_CED_COMPACT=1 RADIANCE_DS41_CED_REPLAY=0 \
 RADIANCE_DS41_INDEX_SHORT=1 RADIANCE_DS41_ISOLATE_PREFILL=1 \
@@ -71,6 +91,8 @@ RADIANCE_DS41_TAIL_MIN=2048 RADIANCE_SHARED_HEADS=1 RADIANCE_PREFIX_TRACE=1 \
 
 | Control | Effect |
 | --- | --- |
+| `RADIANCE_DS41_PREFILL_PIPE=1` | Overlap eligible prefill reductions with computation. The measured profile uses exact transfers. |
+| `expert-fast-adapt: true` | Use recent routing history to update expert placement. The measured profile leaves early promotion off. |
 | `RADIANCE_DS41_ISOLATE_PREFILL=1` | Reserve an eligible long chunk before making decoders wait. Give decoders a turn after it. The model still decides whether it can skip upper layers. |
 | `RADIANCE_DS41_BOUND_GATHER_AHEAD=1` | Optional trial limiting hash work to the next eligible chunk when the independent longer lookahead is off. Leave unset for the example above. |
 | `prefill-staging: "off"` | Use the native 2.13 switch to avoid reserving an expert staging ring. The older `RADIANCE_EXPERT_PREFILL_STAGE=off` remains supported. |

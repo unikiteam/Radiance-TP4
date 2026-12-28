@@ -1,6 +1,6 @@
 # Four R9700s under concurrent load
 
-**Historical GPU results.** These measurements come from the builds that motivated the Radiance 2.13 port. GPU validation of the port is a separate step. Each section identifies the original code and the control used for that particular experiment.
+**Historical GPU results.** These measurements come from the builds that motivated the Radiance 2.13 port. The [2.13 interactive comparison](interactive-213.md) covers the newer four-card runs. Each section identifies the original code and the control used for that particular experiment.
 
 | Model | Question | Observed result |
 | --- | --- | --- |

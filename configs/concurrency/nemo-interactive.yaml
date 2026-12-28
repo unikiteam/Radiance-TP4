@@ -1,0 +1,34 @@
+# NemoChonk Nano, 128 GiB host RAM, 48 active slots. See docs/tp4/profiles.md for the matching switches.
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  host-headroom-mib: 8192
+  gpu-headroom-mib: 512
+models:
+  nemo-nano:
+    model: /models/nemochonk-nano-native.rad
+    tp: 4
+    tp-wire: exact
+    p2p: "on"
+    placement: all_vram
+    vision-tower-placement: ram
+    kv-cache-dtype: fp8
+    max-num-seqs: 48
+    max-queued-requests: 1024
+    max-model-len: 262144
+    max-num-batched-tokens: 4096
+    num-speculative-tokens: 2
+    reasoning-effort: high
+    reasoning-effort-map:
+      medium: high
+      xhigh: max
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    kv-streaming: 1572864
+    kv-host-tokens: 5767168
+    checkpoint-slots: 48
+    prefill-interleave: 1
+    busy-prefill-chunk: "off"
+    checkpoint-interval: 4096
