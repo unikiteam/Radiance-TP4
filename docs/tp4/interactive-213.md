@@ -4,13 +4,35 @@ These measurements include experimental kernels and settings beyond [the publish
 
 Two four-card hosts ran the same synthetic workloads before and after the upgrade. Each has four Radeon AI PRO R9700s at 210 W per GPU with PCIe 4.0 ×16 links to the host. Both profiles use exact TP4 transfers, FP8 attention KV, 262,144 tokens per request, four reserved short-request slots and a 1,024-choice queue limit. The earlier capacity sweeps used different settings.
 
-Rates are tokens per second. In the Nano and DeepSeek version comparisons, each request generated 512 tokens. Single-request decode excludes time to first token. For concurrent requests, prefill is total input divided by time to the last first token. Decode is the combined rate while every stream was decoding at once. “Output over whole run” divides generated tokens by total elapsed time, including prefill. Prompt targets are 8,192, 65,536 and 252,000 tokens, with up to one token of template rounding. Both paired tables use uncached prompts. Neither server preempted a request.
+Rates are tokens per second. In the Nano and DeepSeek version comparisons, each request generated 512 tokens. Single-request decode excludes time to first token. For concurrent requests, prefill is total input divided by time to the last first token. Decode is the combined rate while every stream was decoding at once. “Output over whole run” divides generated tokens by total elapsed time, including prefill. Prompt targets are 8,192, 65,536 and 252,000 tokens, with up to one token of template rounding. All version comparisons use uncached prompts. Neither server preempted a request.
 
-Each row in the two version comparisons represents one paired trial. The seeds match within each pair. The previous engines had been running for over a day. The 2.13 measurements started on freshly loaded engines, with functional checks before the timed runs. Changes include both software and configuration. Draft acceptance varies with the generated text.
+Each row in a version comparison represents one paired trial. The seeds match within each pair. The previous engines had been running for over a day. The 2.13 measurements started on freshly loaded engines, with functional checks before the timed runs. Changes include both software and configuration. Draft acceptance varies with the generated text.
 
 ## NemoChonk Nano, native BF16 trunk with MXFP4 experts
 
-Each column shows 2.10.1 → 2.13.0.
+### Nano production comparison
+
+We replayed all five workloads in the same order on the tuned 2.13 build (local revision `b011369a`). The table compares **2.10.1 → tuned 2.13**. All 27 prompts matched the earlier runs by SHA-256 and token count. Every request generated 512 tokens at temperature zero with low reasoning effort. We observed no cache hits or preemptions.
+
+| Clients × input | Prefill | First token, last client | Decode | Output over whole run |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 8,192 | 5,865 → 11,377 | 1.40 → 0.72 s | 96.6 → 134.3 | 76.6 → 113.1 |
+| 1 × 65,536 | 5,196 → 11,556 | 12.61 → 5.67 s | 76.1 → 151.0 | 26.5 → 56.5 |
+| 8 × 8,192 | 4,857 → 10,101 | 13.50 → 6.49 s | 453.1 → 661.7 | 185.7 → 322.1 |
+| 16 × 8,192 | 4,535 → 9,797 | 28.90 → 13.38 s | 695.5 → 879.3 | 211.3 → 374.4 |
+| 1 × 252,000 | 3,420 → 10,942 | 73.68 → 23.03 s | 57.4 → 146.9 | 6.2 → 19.3 |
+
+On the longest prompt, both versions processed **252,001 input tokens** and generated **512 reasoning tokens** before the length limit. Elapsed time dropped from **82.58 to 26.51 seconds**. The first token was a reasoning token. We checked final answers in separate requests.
+
+Relative to the first 2.13 run, we enabled `RADIANCE_NEMO_BF16_PREFILL=2` and `RADIANCE_NEMO_STREAM_KEYS=1`. We kept the same 48 slots, long-history budget, FP8 KV, exact transfers and two draft tokens. The 16-client row uses 8k prompts. The [16-client test with 252k prompts](#concurrent-long-histories) used the earlier 2.13 build.
+
+Compared with the first 2.13 profile, single-client decode rose from 99.6 to 146.9 tokens/s at 252k and fell from 139.3 to 134.3 at 8k. With 16 clients at 8k, combined decode rose from 855.6 to 879.3 tokens/s. These are single runs.
+
+We also verified arithmetic, reasoning, strict JSON and both required and named tool calls. Three cold lookups and five concurrent cached lookups returned the correct codes. With 16 long requests active, a 17th waited 12.44 seconds and completed on its original connection. A short request got its first token in 0.41 seconds. In a separate test, seven streams were decoding with 1,766,744 tokens already computed. Two uncached prompts of 209,065 and 210,072 tokens each retrieved the correct code while the active histories exceeded the GPU ring.
+
+### First 2.13 comparison
+
+Each column shows 2.10.1 → the first 2.13 profile, before the two additional settings above.
 
 | Clients × input | Prefill | First token, last client | Decode | Output over whole run |
 | --- | ---: | ---: | ---: | ---: |
@@ -40,6 +62,8 @@ The table reports separate paired measurements in one instrumented process. The 
 At 252k and 768 output tokens, mean decode step time dropped from 21.91 to 13.52 ms with about 2.20 accepted output tokens per step in both cases. Time to first token fell from 24.43 to 23.21 seconds. The generated bytes matched within each single-request comparison. Two comparisons with the same uncached 4,096-token input also found bitwise equality across all four GPUs for all final BF16 hidden rows and every FP32 next-token score with the new prefill schedule.
 
 A separate clean build repeated both 768-token inputs with the combined settings. The 65,537-token prompt reached 11,354 prefill and 147.3 decode tokens/s. The 252,001-token prompt reached 11,032 prefill and 143.8 decode tokens/s, with 22.84 s to first token and 28.18 s overall. All 768 generated reasoning tokens matched each earlier control. Arithmetic, JSON schema, required and named tool calls, and concurrent retrieval of distinct codes from cached long prompts passed separately. The clean build used another model load, so its rates show the variation across starts.
+
+We repeated the two 768-token cases during the production rollout after the five workloads above. The longer prompt reached 10,917 prefill and 142.0 decode tokens/s. The shorter one reached 11,318 and 146.4. Both reproduced the control's output byte for byte. The 252k prompt for this test differs from the one used for the 512-token version comparison.
 
 In a separate eight-client trial, each client reused a 65,536-token prefix and generated 768 tokens. Two runs per configuration averaged 597.4 tokens/s during joint decode for the control, 604.5 for balanced rows, 597.9 for MTP row sharding and 598.0 for both. The small differences did not justify enabling either setting. Concurrent output hashes varied even between repeated control runs. Exact multi-client parity remains unverified.
 
