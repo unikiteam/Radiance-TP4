@@ -122,7 +122,7 @@ struct Sdsa {
     /* Scratch shared by the eight layers (declare_wire once, then each layer's declare). */
     struct Wire {
         // Opt-in TP4 scratch. Keep each rank's pages, slots and heat maps independent.
-        bool striped = false, shared = false, distributed = false;
+        bool striped = false, shared = false, distributed = false, decode_rows = false;
         rad_buf row_slots = 0, row_lengths = 0, row_cu = 0;
         rad_buf local_map = 0, local_len = 0, logical_bt = 0, pairs = 0, gathered = 0;
         rad_buf marker = 0, publication = 0;
@@ -239,6 +239,7 @@ struct Sdsa {
         const bool row_shard = !w->striped && !w->distributed &&
                                g.world == 4 && T >= kRowShardMin && row_shard_enabled() &&
                                rad_op_declared(b, "all_gather");
+        w->decode_rows = row_shard && w->shared && enabled("RADIANCE_NEMO_DECODE_ROWS");
         const int64_t shard_part = row_shard ? shard_run_rows(T) : 0;
         const int64_t pad_T = row_shard ? 4 * shard_part : T;
         if (w->distributed && (w->striped || w->shared || g.kv_resident > 0 || sc_rows != kPrefillRows)) {
@@ -915,8 +916,13 @@ struct Sdsa {
             return;
         }
         const bool take_all = (live_cols <= kTopk);
+        /* A long multi-sequence decode/verify has few rows but reads a large, distinct
+         * index for each sequence. Let TP4 reuse the existing row gathers for these rows.
+         * Never change the single-request or prefill dispatch. */
+        const bool shard_decode = w.decode_rows && batch->phase == RAD_PHASE_DECODE &&
+                                  S > 1 && T >= 8 && live_cols >= 65536;
         const bool row_shard = op_gather_slots && op_gather_len && !take_all &&
-                               T >= kRowShardMin &&
+                               (T >= kRowShardMin || shard_decode) &&
                                (S == 1 || (op_row_iota && op_cu_sub && S <= g.max_seqs));
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
@@ -925,7 +931,11 @@ struct Sdsa {
 
         if (row_shard) {
             const int64_t R  = shard_run_rows(T);
-            const int64_t r0 = (int64_t)g.rank * R;
+            /* Keep R lengths 16B aligned. At 8 or 24 rows a trailing rank may contain
+             * only padding. It repeats an in-bounds slice to issue the same gathers,
+             * whose rows beyond T are ignored by both the resolver and attention. */
+            const int64_t first = (int64_t)g.rank * R;
+            const int64_t r0 = first < T ? first : T - R;
             const int64_t rn = std::min(R, T - r0);
             /* 3. Indexer query for this rank's rows [r0, r0 + rn) only. */
             RAD_ISSUE_N(ctx, op_qnorm, rn, brow_slice(w.in.x, r0, rn, g.n_embd),

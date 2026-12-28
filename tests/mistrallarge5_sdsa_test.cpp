@@ -676,13 +676,19 @@ struct Tp4Options {
     const char* rows = "RADIANCE_DSA_ROW_SHARD";
     bool had_rows = std::getenv(rows);
     std::string old_rows = had_rows ? std::getenv(rows) : "";
+    const char* decode = "RADIANCE_NEMO_DECODE_ROWS";
+    bool had_decode = std::getenv(decode);
+    std::string old_decode = had_decode ? std::getenv(decode) : "";
     Tp4Options(bool stripe, bool share, bool split = false) {
+        unsetenv(decode);
         unsetenv(rows);  // Exercise the TP4 Lab default alongside the explicit Nano modes.
         setenv(distributed, split ? "1" : "0", 1);
         setenv(shard, stripe ? "1" : "0", 1);
         setenv(mirror, share ? "1" : "0", 1);
     }
     ~Tp4Options() {
+        if (had_decode) setenv(decode, old_decode.c_str(), 1);
+        else unsetenv(decode);
         if (had_rows) setenv(rows, old_rows.c_str(), 1);
         else unsetenv(rows);
         if (had_distributed) setenv(distributed, old_distributed.c_str(), 1);
@@ -711,6 +717,86 @@ TEST(nemo_tp4_row_sharding_gathers_padded_prefill_only_with_a_replicated_index) 
         CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
         run_step(*x, {}, {256}, 256, &ops, 0);
         CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
+    }
+}
+
+TEST(nemo_tp4_decode_rows_gathers_only_long_queries_before_resolve) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Tp4Options options(false, true);
+        Geom g = sdsa_geom(false, 4, rank, 4096, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        for (bool enabled : {false, true}) {
+            setenv(options.decode, enabled ? "1" : "0", 1);
+            auto x = build(g, false, cfg);
+            REQUIRE(x);
+            CHECK_EQ(x->w.decode_rows, enabled);
+            StreamRig rig;
+            rig.size_for(find_op(x->b, "kv_resolve"), 13);
+            for (int rows : {7, 8, 9, 15, 16, 17, 24, 25, 32}) {
+                const int S = std::min(rows, 8);
+                std::vector<int> qlens(S, rows / S);
+                for (int j = 0; j < rows % S; ++j) ++qlens[j];
+                auto k = kit(x->b, qlens, {});
+                for (auto& p : k->pos) p += 252000;
+                for (auto& v : k->used) v += 252000;
+                for (auto& v : k->ctxl) v += 252000;
+                k->b.max_ctx_len += 252000;
+                std::vector<std::vector<int32_t>> tables;
+                set_group_pitches(*x, k.get(), tables);
+                k->kv[x->caches.core - 1].stream = &rig.st;
+                RadCtx c;
+                c.b = &x->b;
+                c.batch = &k->b;
+                x->in.issue(&c, rows);
+                auto& b = x->blk[0];
+                b.step(&c, &k->b);
+                CHECK(c.step_fail.empty());
+                CHECK_LINT(x->b, &c);
+                check_schemas(x->b, c);
+                const bool split = enabled && rows >= 8;
+                const int R = split ? Sdsa::shard_run_rows(rows) : rows;
+                const int start = !split ? 0 : rank * R < rows ? rank * R : rows - R;
+                const int local = std::min(R, rows - start);
+                int scores = 0, selects = 0, gathers = 0, resolves = 0, attns = 0;
+                for (const auto& issue : c.issues) {
+                    if (issue.op == b.op_score) {
+                        CHECK_EQ(issue.n, local);
+                        CHECK(issue.opd[5].raw == k->b.positions + start);
+                        ++scores;
+                    } else if (issue.op == b.op_select) {
+                        CHECK_EQ(issue.n, local);
+                        CHECK(issue.opd[2].raw == k->b.positions + start);
+                        ++selects;
+                    } else if (issue.op == b.op_gather_slots || issue.op == b.op_gather_len) {
+                        CHECK_EQ(selects, 1);
+                        CHECK_EQ(issue.n, issue.op == b.op_gather_slots ? R * Sdsa::kTopk : R);
+                        CHECK_EQ(issue.opd[1].rows, 4 * R);
+                        ++gathers;
+                    } else if (issue.op == b.op_resolve) {
+                        CHECK_EQ(gathers, split ? 2 : 0);
+                        CHECK_EQ(issue.opd[0].rows, rows);
+                        CHECK_EQ(issue.opd[1].rows, rows);
+                        ++resolves;
+                    } else if (issue.op == b.op_attn) {
+                        CHECK_EQ(resolves, 1);
+                        CHECK_EQ(issue.opd[2].rows, rows);
+                        CHECK_EQ(issue.opd[3].rows, rows);
+                        ++attns;
+                    }
+                }
+                CHECK_EQ(scores, 1);
+                CHECK_EQ(selects, 1);
+                CHECK_EQ(attns, 1);
+            }
+            std::vector<std::string> ops;
+            run_step(*x, std::vector<int>(8, 3), {}, 24, &ops);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
+            run_step(*x, {}, {12, 12}, 24, &ops, 65536);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "all_gather"), 0);
+        }
     }
 }
 
