@@ -143,6 +143,95 @@ time spent between steps and is not a bound on client latency. Admission credits
 and the queue limit are independent. Zero or an unset variable leaves the baseline
 policy intact.
 
+## Reusing Nano prompts
+
+Generate these four alternatives independently of the draft trials. They use
+MTP2, exact TP transfers, FP8 attention KV, a 4,096-token checkpoint interval,
+and the shared BF16 prefill and streamed-key paths. The number of checkpoints
+controls retention of recurrent state in pinned host memory. It does not set
+the number of active sequences or change the long-request admission budget.
+
+| Profile | Checkpoints | Pinned state | Resume | What it measures |
+| --- | ---: | ---: | --- | --- |
+| `prefix-control` | 48 | 1.37 GiB | exact | Existing chunk boundaries |
+| `prefix-192` | 192 | 5.47 GiB | exact | Retaining more sessions |
+| `prefix-shared` | 192 | 5.47 GiB | nearest | Shared system, tool and first-divergence boundaries |
+| `prefix-tail` | 192 | 5.47 GiB | nearest | Also save eligible short prompt tails |
+
+`RADIANCE_NEMO_TAIL_MIN=1024` enables an additional snapshot when at least
+1,024 reusable tokens follow a boundary, including the first 4,096 tokens.
+The stock longer-prompt rule stays in place. For an aligned short prompt, save
+one 16-token block early if the threshold still holds. An identical request
+needs at least one fresh token to compute logits. At exactly 1,024 tokens a
+new turn can reuse the whole checkpoint, while an identical repeat cannot.
+Editing text before the last snapshot can also cause a miss.
+
+The switch defaults to zero. It applies to Nano with prefix caching, tail
+snapshots, nearest resume, an enabled checkpoint store, a positive interval and a prefill span of one.
+These profiles keep inside-chunk snapshots off for the accelerated prefill
+path. An extra split can cost time on a cold prompt. Nearest resume changes
+the partitioning of prefill, so even greedy generation may differ at close
+logits. Use exact resume when requiring the cold run's chunk boundaries.
+
+```sh
+out=$(mktemp -d)
+python3 tools/tp4/nemo/profiles.py --out "$out" --prefix
+python3 tools/tp4/nemo/profiles.py --out "$out" --prefix --check
+```
+
+For each trial, launch a fresh private server with the corresponding YAML and
+environment. The following example assumes the model is named `nemo-nano` on
+loopback port 18001. Give each run its own result file.
+
+```sh
+python3 tools/tp4/nemo/prefix_bench.py --base-url http://127.0.0.1:18001 \
+  --model nemo-nano --out "$out/prefix-control.json"
+```
+
+The benchmark uses synthetic data. It measures the first streamed delta
+(including reasoning), the server's reported cached tokens and common token
+IDs across turns. It checks forced tool calls and changed receipt values.
+It also fills the cache with 64 independent prompts and returns to older and
+recent sessions. It records counts, timings, checks and hashes without saving
+the text. Run on a dedicated endpoint. Additional requests invalidate a run.
+
+The profiles enable aggregate tracing with `X-Taibles-Prefix-Trace`. Use a
+fresh random identifier per tool loop. The scheduler compares consecutive
+text prefixes for up to 32 recent traces at 16-token precision. A trace expires
+after 10 minutes without a new observation. The identifier
+only groups measurements. It grants no cache hits or tenant separation.
+Monitor `prefix_trace_common_tokens` and `prefix_trace_covered_tokens` in
+`/stats` as differences over the same time window. Requests without that
+header still use the cache.
+
+### Four R9700s with 128 GiB of host RAM
+
+We ran 117 synthetic requests per profile on a fresh server each time,
+using low reasoning effort.
+Times are medians to the first streamed delta, including reasoning. Tool
+reuse is the share of overlapping input tokens actually served from cache
+across two tool loops. It excludes unrelated turns.
+
+| Profile | 8 repeats | 4 shared prompts | Tool reuse | 8 oldest returns |
+| --- | ---: | ---: | ---: | ---: |
+| `prefix-control` | 210 ms | 241 ms | 29.4% | 401 ms |
+| `prefix-192` | 212 ms | 241 ms | 29.4% | 49 ms |
+| `prefix-shared` | 213 ms | 38 ms | 89.3% | 51 ms |
+| `prefix-tail` | 31 ms | 46 ms | 98.9% | 54 ms |
+
+Rendered input hashes matched on 116 of 117 prompts. One follow-up
+included an earlier model response that was ten tokens shorter in the
+tail trial. All receipt checks passed.
+
+The repeats span 1,024 to 4,095 tokens. The returning sessions follow 64
+independent 4,201-token prompts. Their first 4,096 tokens fit in a single
+checkpoint. Real conversations can occupy several. Full-store evictions
+fell from 25 to zero with 192 checkpoints on this workload.
+Cold short prompts took 213 ms on the control and 217 ms on
+`prefix-tail`. The latter hit on 7/8 repeats and 5/8 prompts with
+a changed receipt near the end. These measurements do not predict the
+hit rate of an application with a different prompt layout.
+
 ## Verification before timing
 
 1. Run the host tests and the full `sdsa_device_test` in a dedicated GPU window.

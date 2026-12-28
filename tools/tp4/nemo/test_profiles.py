@@ -59,6 +59,31 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected baseline"):
             p.main(self.args + ["--base", str(bad)])
 
+    def test_prefix_trials_measure_the_same_workload(self):
+        p.main(self.args + ["--prefix"])
+        p.main(self.args + ["--prefix", "--check"])
+        self.assertEqual({d.name for d in self.out.iterdir()}, set(p.PREFIX_PROFILES))
+        for name, (slots, resume, flags) in p.PREFIX_PROFILES.items():
+            text = (self.out / name / "serve.yaml").read_text()
+            self.assertEqual(text.replace(f'    checkpoint-slots: {slots}\n    prefix-resume: {resume}\n'
+                                          '    checkpoint-inside: "off"\n', '    checkpoint-slots: 48\n'),
+                             p.BASE.read_text())
+            lines = (self.out / name / "runtime.env").read_text().splitlines()
+            self.assertEqual(lines, p.ENV.read_text().splitlines() + list(flags))
+            self.assertIn("RADIANCE_PREFIX_TRACE_HEADER=X-Taibles-Prefix-Trace", lines)
+            self.assertEqual("RADIANCE_SHARED_HEADS=1" in lines, resume == "nearest")
+            self.assertEqual("RADIANCE_NEMO_TAIL_MIN=1024" in lines, name == "prefix-tail")
+            self.assertEqual(slots, 48 if name == "prefix-control" else 192)
+
+    def test_prefix_trials_require_clean_baselines(self):
+        bad = self.out / "modified"
+        bad.write_text(p.BASE.read_text() + "    prefix-resume: exact\n")
+        with self.assertRaisesRegex(ValueError, "prefix baseline"):
+            p.main(self.args + ["--prefix", "--base", str(bad)])
+        bad.write_text(p.ENV.read_text().rstrip() + "\nRADIANCE_NEMO_TAIL_MIN=1024\n")
+        with self.assertRaisesRegex(ValueError, "experimental flags"):
+            p.main(self.args + ["--prefix", "--env", str(bad)])
+
     def test_rank_validation(self):
         rank = self.out / "ids"
         rank.write_text("0\n0\n")

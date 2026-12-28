@@ -16,6 +16,8 @@ Each comparison uses **252k input tokens per request**. Prefill measures how fas
 
 Nano’s first token arrived in **23.0 seconds**, down from 73.7. We used the same uncached prompt and generated 512 tokens on both 2.10.1 and the tuned 2.13 build. On a [shorter 65k prompt](docs/tp4/interactive-213.md#nano-production-comparison), the tuned build reached **11,556 prefill** and **151.0 decode tokens/s**.
 
+Nano’s [optional prefix caching improvements](tools/tp4/nemo/README.md#reusing-nano-prompts) cut median time to first token from **210 ms to 31 ms** across eight repeated short prompts. In two synthetic tool loops, Nano reused **98.9%** of matching input tokens, up from 29.4%. We measured the first streamed token, which can be part of the model’s reasoning before the answer appears.
+
 ## Single request and concurrent throughput
 
 **252k input tokens per request.** Prefill, time to first token and decode are for one client. The last two columns come from separate concurrent runs. Rates are in tokens/s.

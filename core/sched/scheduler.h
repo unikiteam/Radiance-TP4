@@ -707,8 +707,9 @@ public:
 
     /* plan_chunk's tail-checkpoint rule for each --prefix-resume mode (see the definition).
      * `in_step`: the snapshot is taken inside the last chunk (set_ckpt_inside), which it does not
-     * split, so nearest's quarter-interval floor does not apply. */
-    int64_t tail_checkpoint(int64_t target, bool in_step = false) const;
+     * split, so nearest's quarter-interval floor does not apply. With a request,
+     * the Nano policy can distinguish a full prompt from its history or a probe. */
+    int64_t tail_checkpoint(int64_t target, bool in_step = false, const Request* r = nullptr) const;
     /* The least recompute a snapshot at a shared head (CacheHit::branch_at) must save each later
      * request for the chunk split that takes it. */
     static constexpr int64_t kSharedHeadMin = 256;
@@ -826,6 +827,7 @@ private:
     /* Minimum reusable rows past the last interval (or prompt start) to justify a
      * nearest-resume tail cut. Zero leaves the ordinary interval policy in charge. */
     int64_t       ds41_tail_min_ = 0;
+    int64_t       nemo_tail_min_ = 0;  /* additional eligible tails, never removes an existing save */
     bool          shared_heads_ = false;
 
     /* Diagnostic only. No raw prompts, no cache lookups by run ID and no allocation

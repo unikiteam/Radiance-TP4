@@ -353,6 +353,27 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         if (rows)
             RAD_INFO("scheduler: DeepSeek 4.1 tail checkpoints from %ld reusable tokens past each boundary", rows);
     }
+    /* The native Nano chat template has no generation suffix. Let an ordinary
+     * prompt tail qualify even before its first interval. Reuse the same
+     * history and quantum rules for a custom template with a suffix. */
+    nemo_tail_min_ = 0;
+    if (prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "mistrallarge5" &&
+        prog.meta.n_embd == 3072 && prog.meta.n_vocab == 262144 &&
+        cfg.prefix_cache && cfg.checkpoint_slots != 0 && cfg.prefill_tail_snapshot && !cfg.prefill_tail_64 &&
+        geo_.checkpoints() && !geo_.exact && !geo_.window_ckpt && cfg.prefill_span == 1) {
+        if (const char* v = std::getenv("RADIANCE_NEMO_TAIL_MIN"); v && *v) {
+            const char* end = v + std::strlen(v);
+            const auto result = std::from_chars(v, end, nemo_tail_min_);
+            if (result.ec != std::errc{} || result.ptr != end || nemo_tail_min_ < 0 ||
+                nemo_tail_min_ >= geo_.checkpoint_interval) {
+                RAD_ERR("RADIANCE_NEMO_TAIL_MIN must be zero or a positive token count below the checkpoint interval");
+                return RAD_E_INVAL;
+            }
+            if (nemo_tail_min_ > 0)
+                RAD_INFO("scheduler: Nano additional tail checkpoints from %lld reusable tokens past each boundary",
+                         (long long)nemo_tail_min_);
+        }
+    }
     mixed_target_.reset();
     m_.mixed_step_target_prefill_cap = 0;
     split_sample_ = {};
@@ -2072,7 +2093,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (cut % I >= std::min<int64_t>(2048, I / 32)) editable = cut;
         }
         const int64_t hist = editable > 0 ? editable :
-                             chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
+                             chat ? std::max<int64_t>(tail_checkpoint(r->history_end, false, r), 0) : 0;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
         if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
             /* An explicit tail-only policy should not pay for intermediate window copies or chunk
@@ -2136,13 +2157,13 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
              * by the in-step rule (then it cuts nothing, below), or as a cut (the loop at the end). */
             int64_t tail = -1;
             if (chat) {
-                const int64_t h = inside ? tail_checkpoint(r->history_end, true) : hist;
+                const int64_t h = inside ? tail_checkpoint(r->history_end, true, r) : hist;
                 if (h > n_computed && h < n_computed + want) {
                     tail = h;
                     hist_cut = 0;
                 }
             } else if (!geo_.window_ckpt && editable < 0) {
-                tail = tail_checkpoint(n_target, inside);
+                tail = tail_checkpoint(n_target, inside, r);
             }
             if (inside && tail > n_computed) {
                 if (checkpoint_pos) *checkpoint_pos = tail;
@@ -2322,9 +2343,9 @@ int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t bud
         pts[n++] = p;
     int64_t extra[3] = { -1, -1, -1 };
     if (!geo_.exact && chat)
-        extra[0] = tail_checkpoint(r->history_end, true);
+        extra[0] = tail_checkpoint(r->history_end, true, r);
     else if (!geo_.exact && cfg_.prefill_tail_snapshot)
-        extra[0] = tail_checkpoint(n_target, true);
+        extra[0] = tail_checkpoint(n_target, true, r);
     extra[1] = keep_at / Q * Q;
     for (const int64_t x : extra) {
         if (x <= n_computed || x > end || x > n_target) continue;
@@ -2366,7 +2387,7 @@ int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t bud
  * interval over the interval checkpoint below it, which pays for the extra step; a window
  * snapshot follows its own rule (below). A snapshot taken inside the last chunk (`in_step`)
  * costs no step, only its copy, and is taken wherever it lies past the interval below it. */
-int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
+int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step, const Request* r) const {
     const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
     if (I <= 0 || Q <= 0) return -1;
     if (geo_.exact) {
@@ -2397,6 +2418,19 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
      * Only eligibility changes: keep the same quantum-aligned history or prompt positions
      * already accounted for by BatchBuilder's ckpt_next, even inside the first interval. */
     if (ds41_tail_min_ > 0) return tail % I >= ds41_tail_min_ ? tail : -1;
+    /* Preserve all normal eligibility below, including in-step copies with
+     * a short remainder. An interval boundary already has a periodic save. */
+    if (nemo_tail_min_ > 0 && tail % I >= nemo_tail_min_) {
+        /* PrefixCache::lookup leaves at least one token to recompute logits
+         * on an identical request. Only back up an aligned, newly eligible
+         * first-interval prompt end. A shorter history or an appended turn
+         * can reuse its entire checkpoint, including one at the threshold. */
+        if (tail < I && tail == target && tail - Q >= nemo_tail_min_ &&
+            r && r->output.empty() && target == (int64_t)r->prompt.size() &&
+            !bidi_cuts_run(*r, tail - Q, target))
+            return tail - Q;
+        return tail;
+    }
     if (in_step) return tail > I && tail % I != 0 ? tail : -1;
     return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
 }

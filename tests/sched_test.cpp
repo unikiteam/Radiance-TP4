@@ -13919,3 +13919,135 @@ TEST(nemo_stream_target_times_the_pair_and_drains_budget_waiters) {
     CHECK(next);
     for (auto id : {d, p, w}) CHECK(f.sch.find(id)->state == ReqState::Finished);
 }
+
+namespace {
+void nano_fixed_mtp2(Fixture& f) {
+    f.prog.meta.arch_id = "mistrallarge5";
+    f.prog.meta.n_embd = 3072;
+    f.prog.meta.n_vocab = 262144;
+    f.prog.drafter_name = "mtp";
+    f.prog.drafter.kind = RAD_DRAFT_SERIAL;
+    f.prog.drafter.depth = 2;
+    f.cfg.n_spec = 2;
+    f.cfg.prefix_cache = false;
+}
+}
+
+namespace {
+struct NanoTailFixture : Fixture {
+    NanoTailFixture() : Fixture(8192, 64, 4096, 32768) {
+        nano_fixed_mtp2(*this);
+        prog.ops.resize(1);     // GDP has no fake GDN chunk constraint
+        prog.buffers.resize(1);
+        prog.meta.n_ctx_train = cfg.max_ctx;
+        cfg.max_seqs = 48;
+        cfg.prefix_cache = true;
+        cfg.checkpoint_interval = pc.interval = 4096;
+        cfg.checkpoint_slots = 48;
+    }
+};
+}
+
+TEST(nemo_tail_min_mtp2_snapshots_short_tool_turns_and_preserves_old_tails) {
+    BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", "1024");
+    NanoTailFixture f;
+    REQUIRE_OK(f.start());
+    BudgetSetting changed("RADIANCE_NEMO_TAIL_MIN", "0");
+    CHECK_EQ(f.sch.geometry().quantum, 16);
+    CHECK_EQ(f.sch.tail_checkpoint(1023), -1);
+    CHECK_EQ(f.sch.tail_checkpoint(1024), 1024);
+    CHECK_EQ(f.sch.tail_checkpoint(4096), -1);
+    CHECK_EQ(f.sch.tail_checkpoint(4096 + 1023), -1);
+    CHECK_EQ(f.sch.tail_checkpoint(4096 + 1031), 5120);
+    CHECK_EQ(f.sch.tail_checkpoint(4096 + 23, true), 4112);
+    auto r = f.request(2863, 1);
+    REQUIRE_EQ(r->history_end, 0); // native Nano template has no generation suffix
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 2863, 4096, &ck, 0, r.get()), 2848);
+    CHECK_EQ(ck, 2848);
+    CHECK_EQ(f.sch.plan_chunk(2848, 2863, 4096, &ck, 0, r.get()), 15);
+    CHECK_EQ(ck, -1);
+    r->history_end = 2819; // custom chat template
+    CHECK_EQ(f.sch.plan_chunk(0, 2863, 4096, &ck, 0, r.get()), 2816);
+    CHECK_EQ(ck, 2816);
+    CHECK_EQ(f.sch.plan_chunk(0, 4200, 4096, &ck), 4096);
+    CHECK_EQ(ck, 4096);
+}
+
+TEST(nemo_tail_min_keeps_aligned_repeats_reusable_only_at_a_real_short_prompt_end) {
+    BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", "1024");
+    for (bool inside : {false, true}) {
+        NanoTailFixture f;
+        f.cfg.ckpt_inside_cuts = inside ? 1 : 0;
+        REQUIRE_OK(f.start());
+        REQUIRE_EQ(f.sch.geometry().inside, inside ? 1 : 0);
+        f.sch.set_inside_cuts(f.sch.geometry().inside);
+        auto check = [&](int size, int history, int expected, int start = 0) {
+            auto r = f.request(size, 1);
+            r->history_end = history;
+            int64_t ck = -1;
+            InsideCkpts more;
+            const int64_t want = f.sch.plan_chunk(start, size, 4096, &ck, 0, r.get(), &more);
+            CHECK_EQ(ck, expected);
+            CHECK_EQ(more.n, 0);
+            CHECK_EQ(want, (inside ? size : expected) - start);
+            if (!inside && expected < size) {
+                CHECK_EQ(f.sch.plan_chunk(expected, size, 4096, &ck, 0, r.get()), size - expected);
+                CHECK_EQ(ck, -1);
+            }
+        };
+        check(2048, 0, 2032);
+        check(1024, 0, 1024);
+        check(2051, 0, 2048);
+        check(2064, 2048, 2048);
+        check(2048, 2048, 2032);
+        check(6144, 0, 6144, 4096);
+        auto longer = f.request(3072, 1);
+        CHECK_EQ(f.sch.tail_checkpoint(2048, inside, longer.get()), 2048);
+    }
+}
+
+TEST(nemo_tail_min_leaves_the_shared_system_checkpoint_intact) {
+    BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", "1024");
+    BudgetSetting heads("RADIANCE_SHARED_HEADS", "1");
+    server::Sink sink;
+    sink.shared_head = 1301;
+    NanoTailFixture f;
+    REQUIRE_OK(f.start());
+    auto r = f.request(3077, 1);
+    r->sink = &sink;
+    REQUIRE(f.add(std::move(r)) != 0);
+    for (int i = 0; i < 6 && f.sch.step(); ++i) f.commit_plain();
+    REQUIRE_EQ(f.pc.committed.size(), 2u);
+    CHECK_EQ(f.pc.committed[0], 1296);
+    CHECK_EQ(f.pc.committed[1], 3072);
+}
+
+TEST(nemo_tail_min_is_opt_in_and_does_not_replace_other_policies) {
+    for (int mode = 0; mode < 11; ++mode) {
+        BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", mode == 0 ? "0" : "1024");
+        NanoTailFixture f;
+        if (mode == 1) unsetenv("RADIANCE_NEMO_TAIL_MIN");
+        if (mode == 2) f.cfg.prefix_exact = true;
+        if (mode == 3) f.cfg.prefix_cache = false;
+        if (mode == 4) f.cfg.prefill_tail_snapshot = false;
+        if (mode == 5) f.cfg.prefill_tail_64 = true;
+        if (mode == 6) f.prog.meta.arch_id = "deepseek41";
+        if (mode == 7) f.prog.meta.n_embd = 4096;
+        if (mode == 8) f.prog.meta.n_vocab = 65536;
+        if (mode == 9) f.cfg.prefill_span = 2;
+        if (mode == 10) f.cfg.checkpoint_slots = 0;
+        REQUIRE_OK(f.start());
+        CHECK_EQ(f.sch.tail_checkpoint(2053), -1);
+    }
+    for (const char* value : {"-1", "4096", "8000", "12a", "99999999999999999999"}) {
+        BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", value);
+        NanoTailFixture f;
+        CHECK_EQ(f.start(), RAD_E_INVAL);
+    }
+    BudgetSetting env("RADIANCE_NEMO_TAIL_MIN", "2048");
+    NanoTailFixture f;
+    REQUIRE_OK(f.start());
+    CHECK_EQ(f.sch.tail_checkpoint(1031), -1);
+    CHECK_EQ(f.sch.tail_checkpoint(4096 + 1031), 5120);
+}
