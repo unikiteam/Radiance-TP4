@@ -1,93 +1,54 @@
 # Radiance-TP4
 
-**Long-context inference for concurrent users on four AMD Radeon AI PRO R9700s.**
-
-With 252,000 input tokens per request, we measured **48 simultaneous NemoChonk decoders** and **30 simultaneous DeepSeek decoders** in separate capacity tests. For interactive traffic we [reserve space for shorter requests](#how-many-long-requests-should-run-together) and queue excess long requests.
-
-[Benchmarks](docs/tp4/benchmarks.md) · [Measurements (CSV)](docs/tp4/benchmarks.csv) · [Profiles and switches](docs/tp4/profiles.md) · [Benchmark client](tools/tp4/README.md) · [Upstream README](README-TP4-LAB.md)
-
-> **Development build.** This is an independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/b4ce93488b69ee12ebeb63b8953541ff4298d0b9), based on Radiance 2.13.0, plugin ABI 53. Our work is on `develop`. GPU results come from earlier builds, including patched Radiance 2.10.1 for NemoChonk and 2.11.0 for DeepSeek. The combined 2.13 code still needs a four-card validation run. Build the engine and its plugins together.
-
-## Single request and concurrent throughput
-
-Each row compares a single request with the largest completed batch in which all clients decoded together at that input length (except †). All NemoChonk Nano results use the **native BF16 trunk with MXFP4 experts**. Rates are in **tokens/s**. TTFT is time to first token. **Last TTFT** is the longest wait in the batch.
-
-| Model | Input | 1× prefill | 1× decode | TTFT | Clients | Total prefill | Total decode | Last TTFT |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Flash-Next | 8k | 6,962 | 189.5 | 1.18 s | **64** | 5,146 | **1,401.9** | 101.89 s |
-| Flash-Next | 252k | 6,452 | 163.1 | 39.06 s | **16** | 5,311 | **797.8** | 759.12 s |
-| NemoChonk Nano | 1k | 4,860 | 105.5 | 0.21 s | **32** | 1,608 | **1,106.6** | 20.40 s |
-| NemoChonk Nano | 8k | 5,701 | 102.6 | 1.44 s | **48** | 5,714 | **1,216.4** | 68.82 s |
-| NemoChonk Nano | 252k | 3,020 | 52.5 | 83.43 s | **48** | 2,737 | **552.5** | 4,419.31 s |
-| Glimmer 30B | 8k | 3,491 | 79.2 | 2.35 s | — | — | — | — |
-| Glimmer 30B | 252k | 2,282 | 66.4 | 110.44 s | **2** | 4,674 | **124.8**† | 107.83 s |
-| DeepSeek Flash | 768 | 1,926 | 144.2 | 0.40 s | **16** | 1,575 | **695.1** | 7.80 s |
-| DeepSeek Flash | 8k | 4,879 | 100.4 | 1.68 s | **32** | 3,455 | **587.9** | 75.88 s |
-| DeepSeek Flash | 252k | 5,031 | 70.2 | 50.09 s | **30** | 2,294 | **189.4** | 3,295.89 s |
-
-**Total prefill** divides all input tokens by the last TTFT, including queueing. **Total decode** is the combined rate while every client was generating. Single and batch runs can differ in slot count, scheduling and output length. A dash means no matching measurement. † Glimmer used two TP2 replicas. We summed their client rates because the sampler saw only one replica.
-
-The capacity tests traded latency for throughput. With **48 NemoChonk** requests, the last client waited **73.7 minutes** for its first token. With **30 DeepSeek** requests, it waited **54.9 minutes**. That DeepSeek run used 32 slots and moved memory from prefix reuse to active requests. [Run details](docs/tp4/benchmarks.md#throughput-table-method) · [Burst measurements](docs/tp4/throughput.csv)
-
-## How many long requests should run together?
-
-We budget long requests separately so short requests can still use the full slot count. Each full reservation covers 262,144 tokens including output. When the budget fills, excess long requests wait and short requests can pass them. The separate limit of 1,024 running and waiting choices still applies.
-
-| Interactive setup | Slots | Budget (tokens) | Full reservations | Joint decode | Per client | Short TTFT |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NemoChonk Nano | 48 | 4,194,304 | **16** | 283.7 tok/s | 17.7 tok/s | 5.25 s |
-| DeepSeek Flash | 16 | 2,097,152 | **8** | 167.1 tok/s | 20.9 tok/s | 2.86 s |
-
-The table pairs each deployed budget with a benchmark at that client count. We measured the first 30 seconds of joint decode on independent 252k prompts, then sent one 8k prompt to measure **short TTFT**. We tested NemoChonk with a ceiling of 24 long requests. Going from 16 to 24 barely changed throughput (283.7 to 283.5 tok/s) and increased short TTFT from 5.25 to 6.59 seconds.
-
-**Longer decode windows.** With the budget lifted for 48 clients, NemoChonk averaged **599.6 tok/s** over 95 seconds and **667.4 tok/s** after the first minute. At eight clients DeepSeek averaged **193.4** and **212.6 tok/s** over the same windows. We closed the streams after measurement. The first table reports completed batches.
-
-In a separate queue test, the 17th NemoChonk request waited **18.54 s** and the ninth DeepSeek request waited **79.48 s**. Each started when an active request finished and returned the correct answer on the original connection. [Mixed workloads and queue checks](docs/tp4/benchmarks.md#admitting-short-requests-during-long-batches) · [Timing data](docs/tp4/mixed-traffic.csv)
+Long-context inference on **four AMD Radeon AI PRO R9700s** with 32 GB each.
 
 ## Before and after
 
-All measurements used four 32 GB R9700 cards. Each comparison holds the workload fixed **within that row**. “Last TTFT” means time to the first streamed reasoning or content token on the slower request. The input rates include waiting and any overlapping generation.
+Each comparison uses **252k input tokens per request**. Prefill measures how fast the model reads the prompt. Decode measures how fast it generates tokens.
 
-| Model and workload | Before | After | What changed |
-| --- | --- | --- | --- |
-| [Qwen3.8 Flash-Next](docs/tp4/benchmarks.md#qwen38-flash-next) · 12 × 262k tokens | Original Radiance reached 5 simultaneous decoders before preemption | **12/12 finished** at 79.9 tok/s each during overlap | Window residency with a 48 GiB host store and GPU space reserved for the index |
-| Flash-Next · 16 × 262k tokens | Private 48 GiB store reached 13 simultaneous decoders before preemption | **16/16 finished**, 4.13M active tokens, **49.9 tok/s each** during overlap | One host copy per pair of ranks, same 48 GiB budget and 32 slots |
-| [NemoChonk Nano](docs/tp4/benchmarks.md#distributing-storage) · 2 × 252k lookups | 8 slots · 2.10M KV tokens · 105.1 s last TTFT | 32 slots · **8.39M KV tokens** · 153.5 s last TTFT | Sharded the index and shared one FP8 host copy. Both configurations retrieved both markers. |
-| [Muse Glimmer 1.5 30B](docs/tp4/benchmarks.md#muse-glimmer-15-30b) · 2 × 252k inputs | 3,383 input tok/s · 148.97 s last TTFT · 10.0 / 10.7 client tok/s | **4,674 input tok/s** · **107.83 s** · **63.4 / 61.4 client tok/s** | One TP4 model with 15 drafts → two balanced TP2 replicas with 3 drafts and a smaller batch ceiling |
-| [DeepSeek V4.1 Flash V1](docs/tp4/benchmarks.md#deepseek-v41-flash) · 1 × 252k input | 3,421 input tok/s · 73.67 s TTFT · 68.6 tok/s | **5,031 input tok/s** · **50.09 s** · **70.2 tok/s** | Periodic saves every 8,192 → 32,768 tokens, plus a separate 2,048-token tail threshold |
-| DeepSeek · 56 returns, including 30 tool follow-ups | 131.04 s summed TTFT · 58.23% of common tokens reused on tool follow-ups | **28.46 s** summed TTFT · **87.05%** reused on tool follow-ups | Shared-prefix checkpoints, 96 → 192 snapshots, 8 → 16 GiB host prefix cache |
+| Model | What we measured | Before | After | Gain |
+| --- | --- | ---: | ---: | ---: |
+| [NemoChonk Nano](docs/tp4/interactive-213.md) | Prefill, one request | 3,420 tok/s | **10,385 tok/s** | **3.04×** |
+| NemoChonk Nano | Decode, one request | 57.4 tok/s | **99.6 tok/s** | **1.74×** |
+| [Qwen3.8 Flash-Next](docs/tp4/benchmarks.md#reserving-space-for-index-keys) | Concurrent decoders (12 requests) | 5 | **12** | **2.40×** |
+| [Muse Glimmer 1.5 30B](docs/tp4/benchmarks.md#muse-glimmer-15-30b) | Decode, two clients combined | 20.7 tok/s | **124.8 tok/s** | **6.03×** |
+| [DeepSeek V4.1 Flash](docs/tp4/benchmarks.md#reducing-pauses-during-prefill) | Prefill, one request | 3,421 tok/s | **5,031 tok/s** | **1.47×** |
 
-These are synthetic trials, mostly single passes. The models, tokenizers, runtimes and precision settings differ. The [full report](docs/tp4/benchmarks.md) separates individual changes, identifies the original checkpoints and records tradeoffs. For example, increasing Flash-Next from 32 to 64 slots let more short requests decode together, but nearly doubled median short-request completion time in one mixed workload.
+Upgrading Nano from 2.10.1 to 2.13 cut the wait for the first token from **73.7 to 24.3 seconds**. The other three models used earlier builds.
+
+In a [separate 2.13 test](docs/tp4/interactive-213.md#nano-follow-up-with-mtp2-and-exact-transfers), splitting Nano’s search across GPUs and overlapping communication with computation added **5% prefill** and **62% decode**. Decode reached 161.8 tok/s in that trial. We report the more conservative **143.8 tok/s** from a clean rebuild below. Both runs reproduced all 768 output tokens.
+
+## Single request and concurrent throughput
+
+**252k input tokens per request.** Prefill, time to first token and decode are for one client. The last two columns come from separate concurrent runs. Rates are in tokens/s.
+
+| Model | Prefill | First token | Decode | Clients | Combined decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NemoChonk Nano | 11,032 | 22.8 s | 143.8 | **16** | **729.2** |
+| Qwen3.8 Flash-Next | 6,452 | 39.1 s | 163.1 | **16** | **797.8** |
+| Muse Glimmer 1.5 30B | 2,282 | 110.4 s | 66.4 | **2** | **124.8** |
+| DeepSeek V4.1 Flash | 5,374 | 46.9 s | 77.3 | **8** | **171.3** |
+
+Nano and DeepSeek use [experimental 2.13 builds](docs/tp4/interactive-213.md) that include patches beyond the [published engine](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189). We measured their concurrent rates in [timed windows](docs/tp4/interactive-213.md#concurrent-long-histories). Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
+
+[8k and 65k tests](docs/tp4/interactive-213.md) · [Full capacity benchmarks](docs/tp4/benchmarks.md#throughput-table-method) · [Capacity data (CSV)](docs/tp4/throughput.csv) · [Benchmark client](tools/tp4/README.md)
+
+## How many long requests should run together?
+
+Earlier capacity tests reached **48 simultaneous Nano decoders** and **30 DeepSeek decoders**. The last Nano client waited **74 minutes** for its first token. The last DeepSeek client waited **55 minutes**. For interactive use we budget **16 full contexts on Nano** and **8 on DeepSeek**, leaving room for shorter requests.
+
+When that budget fills, [extra long requests wait](docs/tp4/interactive-213.md#cache-reuse-and-queueing) on the same connection. Short requests can pass them. The server allows 1,024 running and queued choices in total.
 
 ## What we changed
 
-### Flash-Next · spend host RAM once per KV head
-
-At TP4, two ranks carry each of the model's two KV heads. In the original RadianceMemory experiment we reserved space for the index keys independently and stored one copy of each replicated head. Twelve long requests then fit with a 24 GiB host store, down from 48 GiB.
-
-Radiance 2.13 already budgets for index groups that must stay on the GPU. We adapted our replica-sharing idea to its [streaming implementation](docs/KV-STREAMING.md). Each pair shares a host mirror. Each GPU keeps its own ring and lookup tables. The writer waits for the readers and publishes its writes before peers proceed. We also brought over optional FP16 recurrent state. **The new profile uses INT8 KV with scales and BF16 block keys.** The original 48 GiB figure used FP8 KV, INT8 block keys and a different offload policy.
-
-### NemoChonk Nano · share the cache across four GPUs
-
-We use two draft tokens and streamed FP8 KV for the 48-slot runs. Each GPU stores index keys for one quarter of the token positions. The four GPUs merge their local candidates by score and share one copy of the KV history in host RAM.
-
-The [48-client burst](docs/tp4/benchmarks.md#nemochonk-capacity-trials) held **12.22 million active tokens**. In the [later trial](docs/tp4/benchmarks.md#nemochonk-with-a-48-slot-pool), we kept unaffected KV entries on the GPU when new prompts arrived. Over the first 95 seconds of joint decode, throughput rose from 485 to 599.6 tok/s. The arrival pattern also changed, so the trial cannot isolate the effect of KV reuse.
-
-### Glimmer · choose the right parallelism
-
-Our first TP4 patch kept quantization groups intact when the feed-forward width split unevenly. Upstream now handles this generically. We ship both the TP4 control and a balanced pair of TP2 replicas. Reducing the draft depth on a single TP2 replica also mattered. In an isolated test it moved decode from 12.4 to 66.4 tok/s. The pool gives each replica its own prefix cache.
-
-### DeepSeek · save useful conversation boundaries
-
-We kept the 103 GiB Engram lookup table in host RAM to avoid repeated disk reads. Moving from the first working 192 GiB system to the tuned 256 GiB system raised active KV capacity from **286,246 to 4,194,362 tokens**. A cold 252k retrieval went from **89.02 to 47.59 seconds** to first token. [That comparison](docs/tp4/benchmarks.md#from-the-first-working-system-to-the-combined-profile) includes hardware and software changes. We tested 16 simultaneous short streams and a single long retrieval separately.
-
-We isolate eligible long prefill chunks and give active decoders a turn between chunks. We save the reusable end of a conversation independently of the periodic checkpoint interval. We also recognize shared system and tool prefixes, favor checkpoints needed by queued requests, and measure how many tokens returning requests actually reuse.
-
-The shared-prefix option now works across compatible architectures. It recognizes DeepSeek, ChatML and instruction markers and can learn a fork from observed tokens. A hint can request a snapshot. Only the normal cache lookup can authorize reuse. [Configuration and metrics](docs/tp4/profiles.md#deepseek-and-shared-prefixes) explain the controls.
+- **NemoChonk Nano** shares one copy of the FP8 KV cache in host RAM across all four GPUs. We used the native BF16 trunk with MXFP4 experts in every Nano test shown here.
+- **Flash-Next** reached 12 concurrent requests by reserving GPU memory for index keys. In a separate 16-client test, [sharing each KV head](docs/tp4/benchmarks.md#sharing-the-host-copy) between two GPUs let **all 16 finish** with a 48 GiB host cache. Private copies reached 13 before preemption.
+- **Glimmer** moved from one model on four GPUs to two replicas on two GPUs each. We also reduced the draft from 15 tokens to three and lowered the batch limit.
+- **DeepSeek** saves fewer checkpoints during long prompts and keeps the ones at conversation boundaries. With shared prefixes and larger caches, [56 returning requests](docs/tp4/benchmarks.md#keeping-conversations-resumable) spent **28 seconds** waiting for first tokens in total, down from 131.
 
 ## Try it locally
 
-Build on Linux with ROCm, CMake, Ninja and a C++20 compiler. The [upstream instructions](README-TP4-LAB.md#build-from-source) cover prerequisites. Use this checkout for the build.
+This independent fork of [Pearcenator's RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab/tree/b4ce93488b69ee12ebeb63b8953541ff4298d0b9) tracks Radiance 2.13.0 on `develop`. Build the engine and plugins together (ABI 53). See the [upstream build instructions](README-TP4-LAB.md#build-from-source) for Linux, ROCm, CMake, Ninja and C++20 prerequisites.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
