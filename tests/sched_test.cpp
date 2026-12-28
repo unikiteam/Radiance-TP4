@@ -8508,6 +8508,17 @@ TEST(a_built_batch_names_its_own_sequences_in_row_order) {
     CHECK(f.sch.step_seqs(nullptr) == nullptr);
 }
 
+// Production KV group zero is a sentinel. Keep the fixture's original groups
+// and append a full-attention group the streaming scheduler will actually visit.
+static void add_stream_group(Fixture& f) {
+    KVGroupInfo core = f.prog.kv_groups[0];
+    core.name = "stream_core";
+    f.kv.stream_group = (int32_t)f.prog.kv_groups.size();
+    f.prog.kv_groups.push_back(core);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.pc.groups.push_back(f.kv.stream_group);
+}
+
 /* Under uncovered KV streaming, mixing decode rows into a prefill step forces the whole batch onto
  * KVView::Stage and re-stages every decoding sequence's history on every layer. The scheduler must
  * keep prefill chunks and decode steps separate (never RAD_PHASE_MIXED), hold step_next() while
@@ -8517,6 +8528,7 @@ TEST(uncovered_kv_streaming_separates_prefill_from_decode_steps) {
     f.cfg.max_tok = 64;
     alignas(16) uint8_t mirror[0x100]{};
     alignas(16) int32_t dummy[16]{};
+    add_stream_group(f);
     f.kv.streams = true;
     f.kv.stream.host        = mirror;
     f.kv.stream.res         = dummy;
@@ -13799,4 +13811,111 @@ TEST(long_budget_short_arrival_beside_oversized_chunked_prefill) {
     CHECK(f.sch.find(big)->state == ReqState::Finished);
     CHECK(f.sch.find(small)->state == ReqState::Finished);
     CHECK(f.sch.find(other)->state == ReqState::Finished);
+}
+
+TEST(nemo_mixed_target_validates_only_for_the_selected_architecture) {
+    for (const char* value : {"-1", "200ms", "60001", "9999999999999999999999"}) {
+        BudgetSetting setting("RADIANCE_NEMO_MIXED_MS", value);
+        Fixture other, nano;
+        other.prog.meta.arch_id = "deepseek41";
+        REQUIRE_OK(other.start());
+        CHECK_EQ(other.sch.metrics().mixed_step_target_prefill_cap, 0);
+        nano.prog.meta.arch_id = "mistrallarge5";
+        CHECK_EQ(nano.start(), RAD_E_INVAL);
+    }
+    BudgetSetting off("RADIANCE_NEMO_MIXED_MS", "0");
+    Fixture nano;
+    nano.prog.meta.arch_id = "mistrallarge5";
+    REQUIRE_OK(nano.start());
+    CHECK_EQ(nano.sch.metrics().mixed_step_target_prefill_cap, 0);
+}
+
+TEST(nemo_mixed_target_protects_decoders_without_cutting_lone_prefill) {
+    BudgetSetting setting("RADIANCE_NEMO_MIXED_MS", "200");
+    Fixture f(8192, 64, 4096, 32768);
+    f.prog.meta.n_ctx_train = f.cfg.max_ctx;
+    f.cfg.checkpoint_interval = 4096;
+    f.cfg.prefill_interleave = 1;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.prefix_exact = true;
+    f.cfg.max_seqs = 48;
+    f.cfg.n_spec = 2;
+    f.prog.meta.arch_id = "mistrallarge5";
+    REQUIRE_OK(f.start());
+    CHECK_EQ(f.sch.metrics().mixed_step_target_prefill_cap, 1024);
+    const auto d = f.submit(5000, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_tokens, 4096);
+    f.commit_plain();
+    f.step_commit();
+    REQUIRE(f.sch.find(d)->output.size() == 1);
+    const auto p = f.submit(30000, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+    f.commit_plain();
+    CHECK(f.sch.find(p)->n_computed > 0);
+    CHECK(f.sch.find(p)->n_computed <= 1024);
+    f.sch.note_mixed_step_cost(400000000);
+    CHECK_EQ(f.sch.metrics().mixed_step_target_misses, 1);
+    CHECK(f.sch.metrics().mixed_step_target_prefill_cap <= 512);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+    f.commit_plain();
+}
+
+TEST(nemo_stream_target_times_the_pair_and_drains_budget_waiters) {
+    BudgetSetting setting("RADIANCE_NEMO_MIXED_MS", "200");
+    BudgetSetting limit("RADIANCE_LONG_TOKEN_BUDGET", "4096");
+    BudgetSetting threshold("RADIANCE_LONG_THRESHOLD", "1024");
+    BudgetSetting slots("RADIANCE_SHORT_SLOTS", "4");
+    Fixture f;
+    f.prog.meta.arch_id = "mistrallarge5";
+    f.cfg.prefill_interleave = 0;  // split steps must still give the decoder a turn
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.kv_streams = true;
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    alignas(16) uint8_t mirror[256]{};
+    alignas(16) int32_t dummy[16]{};
+    add_stream_group(f);
+    f.kv.streams = true;
+    f.kv.stream.host = mirror;
+    f.kv.stream.res = f.kv.stream.slot_block = f.kv.stream.slot_state = f.kv.stream.ctl = dummy;
+    f.kv.stream.block_bytes = 64;
+    f.kv.stream.slots = 8;
+    REQUIRE_OK(f.start());
+    const auto d = f.submit(32, 24);
+    f.step_commit();
+    const auto p = f.submit(3500, 4);
+    REQUIRE(d && p);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_PREFILL);
+    f.commit_plain();
+    const auto first = f.sch.find(p)->n_computed;
+    CHECK(first > 0 && first <= 128);
+    f.sch.note_mixed_step_cost(1000000); // CPU enqueue only
+    // Throughput policy can prefer a shorter request. Saturate the budget first.
+    const auto w = f.submit(1600, 4);
+    REQUIRE(w);
+    CHECK(f.sch.find(w)->state == ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().mixed_step_target_steps, 0);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+    f.commit_plain();
+    f.sch.note_mixed_step_cost(399000000); // decode waits on prefill
+    CHECK_EQ(f.sch.metrics().mixed_step_target_steps, 1);
+    CHECK_EQ(f.sch.metrics().mixed_step_target_misses, 1);
+    CHECK_EQ(f.sch.metrics().mixed_step_target_prefill_cap, 64);
+    bool next = false;
+    for (int i = 0; i < 128 && f.sch.step(); ++i) {
+        CHECK(f.sch.plan().phase != RAD_PHASE_MIXED);
+        f.commit_plain();
+        if (!next && f.sch.find(p)->n_computed > first) {
+            CHECK(f.sch.find(p)->n_computed <= first + 64);
+            CHECK(f.sch.find(w)->state == ReqState::Waiting);
+            CHECK_EQ(f.sch.find(w)->n_computed, 0);
+            next = true;
+        }
+    }
+    CHECK(next);
+    for (auto id : {d, p, w}) CHECK(f.sch.find(id)->state == ReqState::Finished);
 }

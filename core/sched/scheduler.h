@@ -1220,6 +1220,13 @@ private:
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
+    // Uncovered KV separates prefill from decode. Account for the two steps together:
+    // the prefill may return after enqueue and only the following decode waits on it.
+    bool            nemo_split_target_ = false;
+    struct SplitSample {
+        int64_t rows = 0, ns = 0;
+        bool continues = false;
+    } split_sample_;
     /* Aggregate prefill rows already admitted to this mixed step. The learned cap is a budget
      * for the step, not a per-request allowance. */
     int64_t         mixed_target_prefill_planned_ = 0;

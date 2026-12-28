@@ -462,10 +462,10 @@ std::string Metrics::render() const {
               "Decode-only steps run after a prefill chunk while other sequences decode "
               "(--prefill-interleave).", L, c_steps_held_.get());
     w.counter("radiance:mixed_step_target_steps_total",
-              "Mixed prefill/decode steps observed by the scheduler mixed-step target.",
+              "Mixed steps or paired streamed prefill/decode steps observed by the scheduler.",
               L, c_mixed_step_target_steps_.get());
     w.counter("radiance:mixed_step_target_misses_total",
-              "Mixed steps whose completed service time exceeded the scheduler mixed-step target.",
+              "Mixed steps or streamed pairs exceeding the scheduler mixed-step target.",
               L, c_mixed_step_target_misses_.get());
     if (g_mixed_step_target_cap_.get() > 0)
         w.gauge("radiance:mixed_step_target_prefill_cap",

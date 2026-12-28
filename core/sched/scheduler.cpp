@@ -8,6 +8,7 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -354,7 +355,24 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     mixed_target_.reset();
     m_.mixed_step_target_prefill_cap = 0;
-    if (cfg.mixed_step_target_ms > 0) {
+    split_sample_ = {};
+    nemo_split_target_ = false;
+    if (prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "mistrallarge5") {
+        if (const char* v = std::getenv("RADIANCE_NEMO_MIXED_MS"); v && *v) {
+            const char* end = v + std::strlen(v);
+            int64_t ms = 0;
+            const auto result = std::from_chars(v, end, ms);
+            if (result.ec != std::errc{} || result.ptr != end || ms < 0 || ms > 60000) {
+                RAD_ERR("RADIANCE_NEMO_MIXED_MS must be an integer from 0 to 60000");
+                return RAD_E_INVAL;
+            }
+            if (ms > 0) {
+                cfg_.mixed_step_target_ms = ms;
+                nemo_split_target_ = true;
+            }
+        }
+    }
+    if (cfg_.mixed_step_target_ms > 0) {
         const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
         /* A mixed step never receives a span's wide lone-prefill budget. Validate the same
          * shared budget step() will use, or a spanned deployment can start even though no legal
@@ -384,8 +402,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         RAD_INFO("scheduler: mixed-step target %lld: completed mixed steps teach an adaptive "
                  "aggregate prefill-row cap; while another sequence decodes the cap starts at "
                  "%lld rows and aims for a full mixed-step duration near %lld ms (a soft target)",
-                 (long long)cfg.mixed_step_target_ms, (long long)mixed_target_.cap(),
-                 (long long)cfg.mixed_step_target_ms);
+                 (long long)cfg_.mixed_step_target_ms, (long long)mixed_target_.cap(),
+                 (long long)cfg_.mixed_step_target_ms);
     }
     interleave_left_ = 0;
     ema_chunk_s_ = 0.0;
@@ -2463,7 +2481,8 @@ int64_t Scheduler::busy_cap(int64_t n_computed, int64_t n_target, int64_t budget
      * behind it, or a request waiting to start. Rows planned ahead of it are in the step anyway.
      * An explicit N trades prefill speed for every other row's latency, so it applies whenever
      * the chunk shares the step. */
-    if (reserve <= 0 && !(mode > 0 && shared) && !(mixed_target_active_ && shared)) return finish(budget);
+    if (reserve <= 0 && !(mode > 0 && shared) &&
+        !(mixed_target_active_ && (shared || nemo_split_target_))) return finish(budget);
     reserve = std::max<int64_t>(reserve, 0);
 
     int64_t cap = mode == 0 ? budget : budget - reserve;
@@ -3481,7 +3500,7 @@ const RadBatch* Scheduler::step(int* status) {
     held_prefill_ = 0;
     held_decode_ = 0;
     if (!any_decoding) interleave_left_ = 0;
-    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_)
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || nemo_split_target_)
         hold_prefill = interleave_left_ > 0;
     const LongBudget& limits = long_budget_;
     bool short_turn = false;
@@ -3513,7 +3532,9 @@ const RadBatch* Scheduler::step(int* status) {
     }
     if (stream_uncovered && !hold_prefill)
         hold_decode = true;
-    mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding && !hold_decode;
+    mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding &&
+                           (!hold_decode || nemo_split_target_);
+    if (!any_decoding) split_sample_ = {};
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
      * long as the intervals it carries, so a decode row riding along would wait that long for its
@@ -4351,7 +4372,7 @@ const RadBatch* Scheduler::step(int* status) {
         case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
         default:                ++m_.steps_decode;  break;
     }
-    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_) {
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || nemo_split_target_) {
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
          * to interleave, and holding would only keep the next request out. Nor after a chunk cut
          * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
@@ -4366,7 +4387,10 @@ const RadBatch* Scheduler::step(int* status) {
         }
         if (any_pf) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
-        if (isolated && any_decoding) interleave_left_ = std::max<int64_t>(1, interleave_left_);
+        // Even with interleave off or auto rounding to zero, give held decoders the
+        // next turn. Maintain separate steps when a history exceeds the GPU ring.
+        if ((isolated && any_decoding) || (nemo_split_target_ && any_pf && held_decode_ > 0))
+            interleave_left_ = std::max<int64_t>(1, interleave_left_);
         if (held_prefill_ > 0) ++m_.steps_held;
     }
     for (const StepEntry& e : plan_.e)
@@ -4509,7 +4533,8 @@ bool Scheduler::encodes_pending() const {
 bool Scheduler::encode_due() const {
     std::lock_guard<std::mutex> lk(mu_);
     if (enc_want_.empty()) return false;
-    if (cfg_.prefill_interleave != 0 && interleave_left_ > 0 && has_decoding_locked()) return false;
+    if ((cfg_.prefill_interleave != 0 || nemo_split_target_) &&
+        interleave_left_ > 0 && has_decoding_locked()) return false;
     return true;
 }
 
@@ -5548,17 +5573,32 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced) {
 /* The mixed-step target's one timing entry point. `step_finished` supplies the live bracket;
  * note_mixed_step_cost supplies a deterministic bracket to scheduler tests and host simulations. */
 void Scheduler::mixed_target_observe_locked(int64_t ns) {
+    if (cfg_.mixed_step_target_ms <= 0) return;
+    const auto pending = split_sample_;
+    split_sample_ = {};
+    if (ns <= 0) return;
     int64_t rows = 0;
-    for (const StepEntry& e : plan_.e) if (e.is_prefill) rows += e.n_tokens;
-    if (cfg_.mixed_step_target_ms <= 0 || plan_.phase != RAD_PHASE_MIXED ||
-        rows <= 0 || plan_.n_seq_decode <= 0 || ns <= 0) return;
+    bool continues = mixed_target_prefill_continues_;
+    if (plan_.phase == RAD_PHASE_DECODE && pending.rows > 0) {
+        rows = pending.rows;
+        ns += pending.ns;
+        continues = pending.continues;
+    } else {
+        for (const StepEntry& e : plan_.e) if (e.is_prefill) rows += e.n_tokens;
+        // Never learn from a CPU launch time in isolation. Only pair this chunk with
+        // the immediately following decode, discarding it on any other transition.
+        if (nemo_split_target_ && mixed_target_active_ && held_decode_ > 0 &&
+            plan_.phase == RAD_PHASE_PREFILL)
+            split_sample_ = {rows, ns, continues};
+        if (plan_.phase != RAD_PHASE_MIXED || rows <= 0 || plan_.n_seq_decode <= 0) return;
+    }
 
     const int64_t target_ns = cfg_.mixed_step_target_ms * 1000000ll;
     ++m_.mixed_step_target_steps;
     if (ns > target_ns) ++m_.mixed_step_target_misses;
     const int64_t before = mixed_target_.cap();
     mixed_target_.observe(rows, ns, target_ns, std::max<int64_t>(geo_.quantum, 1),
-                          geo_.shared_tok, mixed_target_prefill_continues_);
+                          geo_.shared_tok, continues);
     m_.mixed_step_target_prefill_cap = mixed_target_.cap();
     if (mixed_target_.cap() != before && (int)log_level() >= (int)Log::Debug)
         RAD_DEBUG("scheduler: mixed-step target observed %.2f ms over %lld prefill token(s); "
