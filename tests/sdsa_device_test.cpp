@@ -833,6 +833,69 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
                extra.c_str()));
 }
 
+// The TP4 prefill selector sees a dense flat score plane and one-token core pages.
+// Compare the new row with libref and with the generic BS1 launch on the same GPU.
+void nemo_streamed_select_case(const KernelPlugin& gpu, const KernelPlugin& ref,
+                               int M, int N, bool holes, bool perf) {
+    const auto* select = gpu.row("dsa_token_select_nemo_i32");
+    const auto* oracle = ref.row("ref_dsa_token_select");
+    if (!select || !oracle) { report("Nano BS1 prefill", false, "row missing"); return; }
+    const int S = holes ? 3 : 1, bcs = holes ? 2 : 1, brs = bcs * N + (holes ? 1 : 0);
+    const int ld = TOPK + 3;
+    std::vector<int32_t> bt((size_t)S * brs, -1), pos(M), cu{0, M};
+    if (holes) cu = {-5, M/3, 2*M/3, M + 11}; // rebased multi-sequence slice
+    for (int seq = 0; seq < S; ++seq) {
+        for (int i = 0; i < N; ++i) {
+            if (seq == 1 && (i % 7 == 1 || i % 23 == 0)) continue;
+            if (seq == 2 && i >= 1703) continue;  // <2048 candidates with a long score row
+            bt[(size_t)seq * brs + i * bcs] = seq * N + N - i - 1;
+        }
+    }
+    std::vector<float> scores((size_t)M * N);
+    std::mt19937 local_rng(703);
+    for (int row = 0; row < M; ++row) {
+        const int c = holes ? row % (M/3) : -1;
+        pos[row] = c == 0 ? -1 : c == 1 ? 2046 : c == 2 ? 2047 : c == 3 ? 2048 :
+                   N - 1 - row % 4;
+        for (int i = 0; i < N; ++i) {
+            const float val = (float)(local_rng() & 0xFFFFFFu) * 0x1p-24f - 0.5f;
+            scores[(size_t)row * N + i] = c == 4 ? 0.f : c == 5 ? (i % 513 ? 1.f : 2.f) :
+                c == 6 ? (i % 11 ? -0.f : 0.f) : c == 7 ? (i % 9 ? -INFINITY : val) :
+                c == 8 ? (i % 3 ? NAN : val) : val;
+        }
+    }
+    std::vector<int32_t> ids((size_t)M * ld, -87), lengths((size_t)M * 2, -88);
+    Dbuf ds(bytes(scores)), db(bytes(bt)), dp(bytes(pos)), dc(bytes(cu));
+    Dbuf old_ids(bytes(ids)), old_len(bytes(lengths)), new_ids(bytes(ids)), new_len(bytes(lengths));
+    const auto tensors = [&](void* s, void* b, void* p, void* c, void* sl, void* l) {
+        return std::vector<RadTensor>{
+            tensor(s, RAD_F32, {M*N}), tensor(b, RAD_I32, {S,N}, {brs,bcs}),
+            tensor(p, RAD_I32, {M}), tensor(c, RAD_I32, {S+1}),
+            tensor(sl, RAD_I32, {M, TOPK}, {ld,1}), tensor(l, RAD_I32, {M}, {2})};
+    };
+    const std::vector<RadParam> params{pint("M", M), pint("block_size", 1),
+        pint("window", 0), pint("seqs", 48), pint("topk", TOPK)};
+    const auto before = tensors(ds.p, db.p, dp.p, dc.p, old_ids.p, old_len.p);
+    const auto after = tensors(ds.p, db.p, dp.p, dc.p, new_ids.p, new_len.p);
+    const int r = run(oracle, tensors(scores.data(), bt.data(), pos.data(), cu.data(),
+                                     ids.data(), lengths.data()), params);
+    const int a = run(select, before, params, nullptr, 0, 0, 1);
+    const int b = run(select, after, params, nullptr, 0, 0, 4);
+    hipcheck(hipDeviceSynchronize(), "BS1 selector");
+    const bool old_ok = old_ids.get() == bytes(ids) && old_len.get() == bytes(lengths);
+    const bool new_ok = new_ids.get() == bytes(ids) && new_len.get() == bytes(lengths);
+    std::string timing;
+    if (perf && !holes) {
+        Timer tm;
+        const double t0 = tm.us([&]{ run(select, before, params, nullptr, 0, 0, 1); }, 16);
+        const double t1 = tm.us([&]{ run(select, after, params, nullptr, 0, 0, 4); }, 16);
+        timing = fmt(" base %.1f us trial %.1f us", t0, t1);
+    }
+    report(fmt("Nano BS1 prefill vs libref M=%d N=%d holes=%d", M, N, (int)holes),
+           r == RAD_OK && a == RAD_OK && b == RAD_OK && old_ok && new_ok,
+           fmt("rc=%d/%d/%d base=%d trial=%d%s", r, a, b, (int)old_ok, (int)new_ok, timing.c_str()));
+}
+
 // Simulate four ranks on one card. Concatenation here models the exact TP wire.
 // Use the same stock H4 and top-k rows on a full index as the oracle. The two
 // sequences have different lengths and page maps. One query forces all ties.
@@ -1060,13 +1123,25 @@ void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool p
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s libr4d.so libref.so [--perf]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s libr4d.so libref.so [--perf|--bs1]\n", argv[0]);
         return 2;
     }
     const bool perf = argc > 3 && !std::strcmp(argv[3], "--perf");
     if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
     KernelPlugin r4d, ref;
     if (!rad_devtest::open_r4d_and_ref(r4d, ref, argv[1], argv[2])) return 1;
+    const bool bs1_only = argc > 3 && !std::strcmp(argv[3], "--bs1");
+    const char* bs1 = std::getenv("RADIANCE_NEMO_BS1");
+    if (bs1 && !std::strcmp(bs1, "1") && r4d.row("nemo_tp4_candidates")) {
+        nemo_streamed_select_case(r4d, ref, 66, 12288, true, false);
+        nemo_streamed_select_case(r4d, ref, 66, 65536, true, false);
+        nemo_streamed_select_case(r4d, ref, 256, 65536, false, perf || bs1_only);
+        nemo_streamed_select_case(r4d, ref, 64, 252016, false, perf || bs1_only);
+        if (bs1_only) return g_fails ? 1 : 0;
+    } else if (bs1_only) {
+        std::fprintf(stderr, "--bs1 requires RADIANCE_NEMO_BS1=1 and libr4d\n");
+        return 2;
+    }
 
     std::printf("selection at the block's geometries\n");
     for (long long M : { 1LL, 2048LL }) {

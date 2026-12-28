@@ -20,6 +20,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -3677,7 +3678,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_batched_kernel(T
 
 /* ====================================================================== dsa_token_select, 1-pass */
 
-/* Single-pass sample-filter-resolve top-2048 selection (win == 0, bs == 16, 16B-aligned scores):
+/* Single-pass sample-filter-resolve top-2048 selection (win == 0, bs 16 or 1, 16B-aligned scores):
  * uses 512 threads (16 waves = 8 waves/SIMD at 1 WG/CU) and 58.1 KiB LDS (6144 candidate cap).
  * Phase A samples 4096 evenly-spaced tokens (16 KiB = 2.4% of a 168K row) into 8 VGPRs/thread
  * and resolves a conservative threshold T_safe targeting sqrt(2048 * 6144) ~ 3547 candidates.
@@ -3800,6 +3801,7 @@ __device__ __forceinline__ void sel1_bitonic_sub128(uint32_t (&v)[4], bool asc, 
     for (int r = 0; r < 4; ++r) sel1_bitonic_sub32(v[r], asc, lane);
 }
 
+template <int Page>
 __global__ __launch_bounds__(kSel1Threads)
 void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     (void)a;
@@ -3859,21 +3861,21 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             return;
         }
         bt_cs = S0->bt_cs;
-        const int max_tok = S0->nb * 16;
+        const int max_tok = S0->nb * Page;
         rem_end = min(p + 1, min(S0->s_cols, max_tok));
         sc = S0->scores + (size_t)m * S0->s_ld;
         tb = S0->bt + (size_t)seq * S0->bt_rs;
     }
 
     auto slot_at = [&](int tok) __attribute__((always_inline)) -> int32_t {
-        const int32_t pg = dsa_ldg_i32(tb + (long)(tok >> 4) * bt_cs);
-        return (pg >= 0) ? (int32_t)((pg << 4) | (tok & 15)) : -1;
+        const int32_t pg = dsa_ldg_i32(tb + (long)(tok / Page) * bt_cs);
+        return pg >= 0 ? pg * Page + tok % Page : -1;
     };
 
     /* Check once whether all live page-table entries are valid so streaming passes skip tb loads. */
     bool all_pg_ok = false;
     {
-        const int n_blks = (rem_end + 15) >> 4;
+        const int n_blks = (rem_end + Page - 1) / Page;
         uint32_t any_neg = 0u;
         if (bt_cs == 1 && (((uintptr_t)tb & 15u) == 0u)) {
             const int n_b4 = n_blks >> 2;
@@ -3900,6 +3902,33 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     const dsa_f4* const sc4 = reinterpret_cast<const dsa_f4*>(sc);
     const int n4 = rem_end >> 2;
 
+    /* With one-token pages the four scores need not share validity or addresses.
+     * Mask holes before sampling, candidate collection and all histogram passes.
+     * -inf maps to the excluded key zero. On dense rows the table is only read
+     * during the initial validity check and when emitting physical ids. */
+    auto load4 = [&](int g) __attribute__((always_inline)) -> dsa_f4 {
+        dsa_f4 v = dsa_ldg_f4(sc4 + g);
+        if constexpr (Page == 1) {
+            if (!all_pg_ok) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (slot_at(g * 4 + j) < 0) v[j] = -INFINITY;
+            }
+        }
+        return v;
+    };
+    auto group_ok = [&](int g) __attribute__((always_inline)) -> bool {
+        return Page == 1 || all_pg_ok || slot_at(g * 4) >= 0;
+    };
+    /* For Page == 1 keep logical positions until emission. For Page == 16
+     * translate the whole aligned group once, as in the original kernel. */
+    auto base4 = [&](int g) __attribute__((always_inline)) -> int32_t {
+        return Page == 1 ? g * 4 : slot_at(g * 4);
+    };
+    auto emit_slot = [&](int base, int j) __attribute__((always_inline)) -> int32_t {
+        return Page == 1 ? slot_at(base + j) : base + j;
+    };
+
     auto emit_all_and_return = [&]() __attribute__((always_inline)) {
         const SelKarg Sw = sel_karg();
         int32_t* const ou = Sw->slots + (size_t)m * Sw->o_ld;
@@ -3909,10 +3938,9 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             uint32_t hm = 0u;
             int32_t sl0 = -1;
             if (g < n4) {
-                const dsa_f4 v = dsa_ldg_f4(sc4 + g);
-                const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
-                if (all_pg_ok || pg >= 0) {
-                    sl0 = (pg << 4) | ((g & 3) << 2);
+                const dsa_f4 v = load4(g);
+                sl0 = base4(g);
+                if (sl0 >= 0) {
                     hm = (dsa_key_from_f32(v[0]) != 0u ? 1u : 0u) |
                          (dsa_key_from_f32(v[1]) != 0u ? 2u : 0u) |
                          (dsa_key_from_f32(v[2]) != 0u ? 4u : 0u) |
@@ -3930,7 +3958,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     if ((hm >> j) & 1u) {
-                        if (cur < 2048u) dsa_stg_i32(ou + cur, sl0 + j);
+                        if (cur < 2048u) dsa_stg_i32(ou + cur, emit_slot(sl0, j));
                         ++cur;
                     }
                 }
@@ -3965,6 +3993,8 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     };
 
     if (rem_end <= 2048) {
+        /* Finish the page-validity reduction before the emitter reuses wsum. */
+        lds_barrier();
         emit_all_and_return();
         return;
     }
@@ -3998,7 +4028,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
                     uint32_t m_u = 0u;
                     if (mb[u]) {
                         const int g = base_g0 + u * kSel1Threads + t;
-                        if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                        if (group_ok(g)) {
                             const uint32_t k0 = dsa_key_from_f32(vv[u][0]);
                             const uint32_t k1 = dsa_key_from_f32(vv[u][1]);
                             const uint32_t k2 = dsa_key_from_f32(vv[u][2]);
@@ -4048,12 +4078,12 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             dsa_f4 vv_cur[kVecU];
 #pragma unroll
             for (int u = 0; u < kVecU; ++u)
-                vv_cur[u] = dsa_ldg_f4(sc4 + u * kSel1Threads + t);
+                vv_cur[u] = load4(u * kSel1Threads + t);
             for (; g0 + 2 * kStep <= n4; g0 += kStep) {
                 dsa_f4 vv_nxt[kVecU];
 #pragma unroll
                 for (int u = 0; u < kVecU; ++u)
-                    vv_nxt[u] = dsa_ldg_f4(sc4 + g0 + kStep + u * kSel1Threads + t);
+                    vv_nxt[u] = load4(g0 + kStep + u * kSel1Threads + t);
                 sched_barrier();
                 filter_chunk(g0, vv_cur, false);
 #pragma unroll
@@ -4068,7 +4098,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             for (int u = 0; u < kVecU; ++u) {
                 const int g = g0 + u * kSel1Threads + t;
                 vv_rem[u] = (g < n4)
-                    ? dsa_ldg_f4(sc4 + g)
+                    ? load4(g)
                     : dsa_f4{ -INFINITY, -INFINITY, -INFINITY, -INFINITY };
             }
             filter_chunk(g0, vv_rem, true);
@@ -4077,7 +4107,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         if (tail0 < rem_end && wave == 0) {
             const int b = tail0 + lane;
             uint32_t k = 0u;
-            if (b < rem_end && (all_pg_ok || dsa_ldg_i32(tb + (long)(b >> 4) * bt_cs) >= 0))
+            if (b < rem_end && (all_pg_ok || slot_at(b) >= 0))
                 k = dsa_key_from_f32(dsa_ldg_f32(sc + b));
             const bool pass = (k != 0u) && (strict_k ? (k > thr_k) : (k >= thr_k));
             const uint32_t mp = (uint32_t)__ballot(pass);
@@ -4250,8 +4280,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const uint32_t tok = v[r] & 0x7FFFFFFFu;
-            const int32_t pg   = dsa_ldg_i32(tb + (long)(tok >> 4) * bt_cs);
-            dsa_stg_i32(ou + wbase + r * 32 + lane, (pg << 4) | (int32_t)(tok & 15u));
+            dsa_stg_i32(ou + wbase + r * 32 + lane, slot_at((int)tok));
         }
         if (t == 0) dsa_stg_i32(Se->length + (long)m * Se->len_s, 2048);
     };
@@ -4276,8 +4305,8 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             const int cid  = u * 256 + pair;
             const int blk8 = (int)((((uint64_t)cid * 2u + 1u) * (uint64_t)n8) >> 10);
             const int g = (blk8 << 1) + sub;
-            const dsa_f4 vv = dsa_ldg_f4(sc4 + g);
-            const bool ok = all_pg_ok || (dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0);
+            const dsa_f4 vv = load4(g);
+            const bool ok = group_ok(g);
             sk[u * 4 + 0] = ok ? dsa_key_from_f32(vv[0]) : 0u;
             sk[u * 4 + 1] = ok ? dsa_key_from_f32(vv[1]) : 0u;
             sk[u * 4 + 2] = ok ? dsa_key_from_f32(vv[2]) : 0u;
@@ -4372,8 +4401,8 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
 
         uint32_t zero_cnt = 0u;
         for (int g = t; g < n4; g += kSel1Threads) {
-            const dsa_f4 v = dsa_ldg_f4(sc4 + g);
-            if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+            const dsa_f4 v = load4(g);
+            if (group_ok(g)) {
                 dsa_hist12_add(v[0], sh_buf, zero_cnt);
                 dsa_hist12_add(v[1], sh_buf, zero_cnt);
                 dsa_hist12_add(v[2], sh_buf, zero_cnt);
@@ -4437,11 +4466,11 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             }
         };
         for (int g = t; g < n4; g += kSel1Threads) {
-            const dsa_f4 v = dsa_ldg_f4(sc4 + g);
+            const dsa_f4 v = load4(g);
             const float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
             const float mn = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
             if (!has_r12 || (mx >= f_lo12 && mn <= f_hi12)) {
-                if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                if (group_ok(g)) {
                     add_mid(v[0]); add_mid(v[1]); add_mid(v[2]); add_mid(v[3]);
                 }
             }
@@ -4485,11 +4514,11 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             }
         };
         for (int g = t; g < n4; g += kSel1Threads) {
-            const dsa_f4 v = dsa_ldg_f4(sc4 + g);
+            const dsa_f4 v = load4(g);
             const float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
             const float mn = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
             if (!has_r24 || (mx >= f_lo24 && mn <= f_hi24)) {
-                if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                if (group_ok(g)) {
                     add_lo8(v[0]); add_lo8(v[1]); add_lo8(v[2]); add_lo8(v[3]);
                 }
             }
@@ -4534,7 +4563,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         uint32_t hm = 0u, em = 0u;
         int32_t sl0 = -1;
         if (g < n4) {
-            const dsa_f4 v = dsa_ldg_f4(sc4 + g);
+            const dsa_f4 v = load4(g);
             const float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
             if (!has_t || (strict_gt ? (mx > f_t) : (mx >= f_t))) {
                 const uint32_t k0 = dsa_key_from_f32(v[0]);
@@ -4548,9 +4577,8 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
                        ((k2 == exact_T) ? 4u : 0u) | ((k3 == exact_T) ? 8u : 0u))
                     : 0u;
                 if ((hm_u | em_u) != 0u) {
-                    const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
-                    if (all_pg_ok || pg >= 0) {
-                        sl0 = (pg << 4) | ((g & 3) << 2);
+                    sl0 = base4(g);
+                    if (sl0 >= 0) {
                         hm  = hm_u;
                         em  = em_u;
                     }
@@ -4571,10 +4599,10 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 if ((hm >> j) & 1u) {
-                    dsa_stg_i32(ou + cur_h, sl0 + j);
+                    dsa_stg_i32(ou + cur_h, emit_slot(sl0, j));
                     ++cur_h;
                 } else if ((em >> j) & 1u) {
-                    if (cur_e < exact_need) dsa_stg_i32(ou + 2048u - exact_need + cur_e, sl0 + j);
+                    if (cur_e < exact_need) dsa_stg_i32(ou + 2048u - exact_need + cur_e, emit_slot(sl0, j));
                     ++cur_e;
                 }
             }
@@ -6112,15 +6140,29 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (int)M, (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
             (int)s_cols
         };
+        /* Streamed Nano prefill only. The final score slices over long contexts
+         * are exactly 64 rows. Select the same ordinary, packet-barriered kernel
+         * at this boundary as on taller slices. Keep decode and verify unchanged. */
+        static const bool bs1_enabled = [] {
+            const char* e = std::getenv("RADIANCE_NEMO_BS1");
+            return e && !std::strcmp(e, "1");
+        }();
+        const bool one_pass = scores && topk == 2048 && win == 0 &&
+                              ((uintptr_t)scores->data & 15u) == 0u && (s_ld & 3L) == 0L &&
+                              sc_lim >= kSel1MinCols;
+        if (bs1_enabled && one_pass && bs == 1 && a->world_size == 4 &&
+            M >= 64 && M > 4 * (long)bt->shape[0] && sc_lim <= 262144) {
+            const unsigned gx1 = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSel1Threads / 32));
+            return R4D_EMIT(s, dsa_token_select_1pass_kernel<1>, dim3(gx1), dim3(kSel1Threads),
+                            0, sargs);
+        }
         const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
         if (chain)
             return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
                             dim3(kSelThreads), 0, sargs);
-        if (scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
-            (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
-            sc_lim >= kSel1MinCols) {
+        if (one_pass && bs == 16) {
             const unsigned gx1 = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSel1Threads / 32));
-            return R4D_EMIT(s, dsa_token_select_1pass_kernel, dim3(gx1), dim3(kSel1Threads),
+            return R4D_EMIT(s, dsa_token_select_1pass_kernel<16>, dim3(gx1), dim3(kSel1Threads),
                             0, sargs);
         }
         const unsigned gx = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(kSelThreads / 32));

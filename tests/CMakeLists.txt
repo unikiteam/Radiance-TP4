@@ -642,6 +642,13 @@ foreach(t ${RAD_TESTS})
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+      add_test(NAME ${n}_bs1 COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                     ${RAD_PLUGIN_OUT}/kernels/libref.so --bs1)
+      set_tests_properties(${n}_bs1 PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_NEMO_BS1=1")
     endif()
     # The same test over libr3d's rows of these ops, on gfx110x.
     if(RAD_HIP_FOUND AND TARGET libr3d AND TARGET libref)
