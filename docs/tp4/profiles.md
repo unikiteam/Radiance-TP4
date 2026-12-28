@@ -110,6 +110,14 @@ For the matched cache test, start with shared heads off, 96 checkpoint slots and
 
 For tracing, supply a fresh random lowercase UUIDv4 per conversation loop in `X-Radiance-Prefix-Trace`. Reuse it for that loop's related single-choice text chat requests. To match an existing client, set `RADIANCE_PREFIX_TRACE_HEADER` to its dedicated header name. Do not send user IDs or secrets. The key never authorizes reuse. The scheduler compares fingerprints of 16-token spans for up to 32 recent loops within ten minutes. Read aggregate counters from `/metrics`, including `radiance:prefix_trace_common_tokens_total` and `radiance:prefix_trace_covered_tokens_total`. Protect telemetry like other server metrics.
 
+## Prioritizing interactive requests
+
+Send `"priority": 100` at the top level of each chat completion, including follow-ups after tool calls. Leave it out for background jobs. The default request priority is zero. Set `RADIANCE_INTERACTIVE_PRIORITY` on the server to change the threshold (default 100). A threshold of zero disables the extra scheduling policy and keeps the usual priority queue.
+
+When a background prompt is already running, an interactive prompt can start at the next eligible chunk boundary. After three preferred prefill turns, a running background prompt gets a turn. While a chat streams, the scheduler gives decoders three steps between background chunks and normally limits each of those chunks to 512 tokens. Larger kernel alignment requirements, indivisible embeddings and bidirectional encoders can exceed that limit. This trades some background throughput for shorter pauses during a reply.
+
+Priority does not interrupt an executing GPU batch or reserve slots. Requests still wait for a free slot, KV space and long-context credits. The HTTP queue limit still applies.
+
 ## Keeping short requests responsive
 
 Set `RADIANCE_LONG_TOKEN_BUDGET` on the server process to limit how much **active long-request work** is admitted. The default is zero, which leaves this policy off. This setting does not allocate memory, resize the KV pool, shorten the model context or change the global sequence limit.
