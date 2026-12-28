@@ -138,13 +138,50 @@ __device__ __forceinline__ void kv_sort_claims(int* list, int n, int tid) {
     }
 }
 
+/* A 1.57M-slot ring is a poor fit for a one-workgroup free count. In the
+ * opt-in path each workgroup compacts a hand-ordered tile into its own part
+ * of miss_slot (not live until placement), recording the tile count in
+ * unused miss_block scratch. This is a fresh snapshot each launch: warm
+ * pruning, identity writes and the ring reset need no additional bookkeeping. */
+constexpr int kFreeTile = 2 * kThreads;
+
+__device__ __forceinline__ int kv_prefix(int n, int tid, int* sum, int* off) {
+    const int lane = tid & 31, wave = tid >> 5;
+    const int w = (int)gen_wave_prefix_u32((uint32_t)n, lane);
+    if (lane == 31) sum[wave] = w;
+    __syncthreads();
+    if (!wave) off[lane] = (int)gen_wave_prefix_u32((uint32_t)sum[lane], lane);
+    __syncthreads();
+    return (wave ? off[wave - 1] : 0) + w;
+}
+
+__global__ __launch_bounds__(kThreads) void kv_free_tiles(
+    const int32_t* __restrict__ sb, const int32_t* __restrict__ st,
+    const int32_t* __restrict__ ctl, int32_t* __restrict__ ids,
+    int32_t* __restrict__ counts, int slots, int ld) {
+    __shared__ int sum[32], off[32];
+    const int tid = (int)threadIdx.x, tile = (int)blockIdx.x;
+    const int epoch = (int)((uint32_t)ctl[0] + 1u);
+    const int hand = (unsigned)ctl[1] < (unsigned)slots ? ctl[1] : 0;
+    const int base = tile * kFreeTile, i = base + 2 * tid;
+    int a = i + hand;
+    if (a >= slots) a -= slots;
+    const int b = a + 1 == slots ? 0 : a + 1;
+    const int fa = i < slots && sb[a] < 0 && st[(size_t)a * ld] != epoch;
+    const int fb = i + 1 < slots && sb[b] < 0 && st[(size_t)b * ld] != epoch;
+    const int end = kv_prefix(fa + fb, tid, sum, off);
+    if (fa) ids[base + end - fb - 1] = a;
+    if (fb) ids[base + end - 1] = b;
+    if (tid == kThreads - 1) counts[tile] = end;
+}
+
 __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
     int32_t* __restrict__ res, int32_t* __restrict__ slot_block,
     int32_t* __restrict__ slot_state, int32_t* __restrict__ ctl,
     const uint8_t* __restrict__ host, uint8_t* __restrict__ cache,
     int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot,
-    int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache) {
+    int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache, int free_at) {
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free, s_hand, s_stop, s_has_ident, s_ovf_flag;
@@ -156,13 +193,13 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int* const s_list = s_dyn;
     int* const s_ent = s_dyn + cap;
     /* The claim gather's fill counter. */
-    __shared__ int s_wc;
+    __shared__ int s_wc, s_retry, s_wrap, s_fallback;
 
     const int tid = (int)threadIdx.x;
 
     /* ---- 1. the epoch ---- */
     if (tid == 0) {
-        s_epoch = ctl[0] + 1;
+        s_epoch = (int32_t)((uint32_t)ctl[0] + 1u);
         s_lookups = 0;
         s_claims = 0;
         s_hits = 0;
@@ -171,6 +208,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         s_placed = 0;
         s_overflow = 0;
         s_free = 0;
+        s_retry = 0;
         /* This call's miss count, cleared here: a call that claims nothing returns before the sweep. */
         ctl[2] = 0;
     }
@@ -197,6 +235,9 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                     /* One heat bump a slot a call, by the first stamper. */
                     slot_state[(size_t)s * sst_ld + 1] =
                         kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
+                    /* A well-formed hit never points at a hole. Recount after stamping
+                     * if the maps disagreed, to preserve the original fallback too. */
+                    if (free_at && slot_block[s] < 0) atomicExch(&s_retry, 1);
                     ++hits;
                 }
             } else if (s == -1) {
@@ -326,7 +367,134 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     /* Free slots are taken before any resident block is evicted (step 4). One coalesced pass over
      * the slot maps counts them, so a full ring goes straight to CLOCK instead of scanning a turn
      * per miss. A slot this call stamped is not free: it is the call's own. */
-    if (claims > 0) {
+    const bool indexed = free_at && claims > 0 && !s_retry;
+    int32_t* const counts = miss_block + free_at;
+    int32_t* const free_ids = counts + (free_at ? kThreads : 0);
+    if (indexed) {
+        const int tiles = (slots + kFreeTile - 1) / kFreeTile;
+        const int n = tid < tiles ? counts[tid] : 0;
+        const int end = kv_prefix(n, tid, s_cnt, s_off);
+        __syncthreads();  /* all waves have read the wave offsets */
+        s_cnt[tid] = end;
+        if (tid == kThreads - 1) {
+            s_free = end;
+            s_wrap = 0;
+            s_has_ident = 0;
+        }
+        __syncthreads();
+
+        /* Compact only the first want free slots, in hand order, before
+         * reusing miss_slot. Find each tile by lower bound on its end. */
+        const int nf = s_free < want ? s_free : want;
+        for (int k = tid; k < nf; k += kThreads) {
+            int lo = 0, hi = tiles - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi) / 2;
+                if (s_cnt[mid] <= k) lo = mid + 1;
+                else hi = mid;
+            }
+            const int pos = k - (lo ? s_cnt[lo - 1] : 0);
+            free_ids[k] = miss_slot[lo * kFreeTile + pos];
+        }
+        int kinds = 0;
+        for (int k = tid; k < want; k += kThreads) {
+            const int b = miss_block[k];
+            const bool own = b < slots && slot_state[(size_t)b * sst_ld] != epoch &&
+                             (slot_block[b] < 0 || slot_block[b] == b);
+            /* A self-map missing its reverse entry uses the original
+             * serial fallback. In a consistent ring only modes 1-3 occur. */
+            kinds |= !own ? 2 : slot_block[b] < 0 ? 1 : 4;
+        }
+        if (kinds) atomicOr((unsigned int*)&s_has_ident, (unsigned int)kinds);
+        __syncthreads();
+
+        /* All identities leave the hand alone. Without an identity the
+         * kth free slot is exactly the kth victim. Once those run out the
+         * ordinary parallel CLOCK starts at the advanced hand. */
+        const int mode = s_has_ident;
+        if (mode == 3) {
+            /* The first nf claims use one hole each. For claim k below
+             * hand, earlier successful identities precede this id in
+             * circular order. Its own slot is still free iff its rank is
+             * at least k. Above hand subtract the accepted identities
+             * below hand: those are later in circular order. */
+            const int hand = (unsigned)ctl[1] < (unsigned)slots ? ctl[1] : 0;
+            int wraps = 0;
+            for (int k = tid; k < nf; k += kThreads) {
+                const int b = miss_block[k];
+                bool own = b < slots && slot_block[b] < 0 && slot_state[(size_t)b * sst_ld] != epoch;
+                if (own && b < hand) {
+                    const int f = free_ids[k];
+                    own = f >= hand || b >= f;
+                    wraps += own;
+                }
+                miss_slot[k] = own ? b : -1;
+            }
+            if (wraps) atomicAdd(&s_wrap, wraps);
+            __syncthreads();
+            for (int k = tid; k < nf; k += kThreads) {
+                const int b = miss_slot[k];
+                if (b < 0) continue;
+                if (b >= hand) {
+                    const int f = free_ids[k - s_wrap];
+                    if (f < hand || f > b) { miss_slot[k] = -1; continue; }
+                }
+                slot_state[(size_t)b * sst_ld] = epoch;
+            }
+            __syncthreads();
+
+            /* Pair the remaining claims in id order with the remaining
+             * holes in hand order. Two stable compactions, one temporary
+             * array of claim indices. Only the last ordinary placement
+             * advances the hand. */
+            const int chunk = (nf + kThreads - 1) / kThreads;
+            const int lo = tid * chunk, hi = lo + chunk < nf ? lo + chunk : nf;
+            int nc = 0, ns = 0;
+            for (int k = lo; k < hi; ++k) {
+                nc += miss_slot[k] < 0;
+                if (slot_state[(size_t)free_ids[k] * sst_ld] == epoch) free_ids[k] = -1;
+                else ++ns;
+            }
+            const int ce = kv_prefix(nc, tid, s_cnt, s_off);
+            __syncthreads();
+            const int se = kv_prefix(ns, tid, s_cnt, s_off);
+            if (tid == kThreads - 1) s_fallback = ce;
+            int32_t* const deferred = free_ids + nf;
+            int i = ce - nc;
+            for (int k = lo; k < hi; ++k)
+                if (miss_slot[k] < 0) deferred[i++] = k;
+            __syncthreads();
+            i = se - ns;
+            for (int k = lo; k < hi && i < s_fallback; ++k) {
+                const int s = free_ids[k];
+                if (s < 0) continue;
+                miss_slot[deferred[i++]] = s;
+                if (i == s_fallback) ctl[1] = s + 1 == slots ? 0 : s + 1;
+            }
+            __syncthreads();
+        }
+        const int take = mode == 1 ? want : mode <= 3 ? nf : 0;
+        for (int k = tid; k < take; k += kThreads) {
+            const int b = miss_block[k];
+            const int s = mode == 1 ? b : mode == 2 ? free_ids[k] : miss_slot[k];
+            slot_block[s] = b;
+            slot_state[(size_t)s * sst_ld] = epoch;
+            slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
+            res[b] = s;
+            miss_slot[k] = s;
+        }
+        __syncthreads();
+        if (tid == 0 && mode <= 3) {
+            if (mode == 2 && take) {
+                const int last = free_ids[take - 1];
+                ctl[1] = last + 1 == slots ? 0 : last + 1;
+            }
+            s_placed = take;
+            s_free = 0;
+            s_has_ident = 0;
+        }
+    }
+    if (claims > 0 && !indexed) {
         int nf = 0;
         if ((slots & 3) == 0 && ((uintptr_t)slot_block & 15u) == 0) {
             const int4* const sb4 = (const int4*)slot_block;
@@ -361,7 +529,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * consecutive slots from `hand` in parallel, prefix-sum immediate victims, find the exact
      * serial stop position, and update maps/heat in parallel. Exact bit-for-bit match to the
      * serial CLOCK loop below. */
-    if (claims > 0 && s_free == 0) {
+    if (claims > 0 && !indexed && s_free == 0) {
         if (tid == 0) s_has_ident = 0;
         __syncthreads();
         const int nmiss = s_nmiss;
@@ -383,7 +551,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             int h = ctl[1];
             if (h < 0 || h >= slots) h = 0;
             s_hand = h;
-            s_placed = 0;
+            /* An indexed free prefix, if any, is already in place. */
             s_ovf_flag = s_overflow ? 1 : 0;
         }
         __syncthreads();
@@ -684,12 +852,31 @@ static int gen_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
      * its 513, a wide prefill does not and step 7 reads the map. */
     const long long entries = (long long)M * pitch;
     const int ecache = entries <= (long long)(room - cap) ? (int)entries : 0;
+    /* Only the selected large-ring decode geometry. The miss list can
+     * use at most pow2ceil(entries) words. Its tail must hold the 1024
+     * tile counts and two arrays of at most entries ids. Each array
+     * occupies <= 1/4 of pow2ceil(slots), as does pow2ceil(entries).
+     * For slots >= 16384, the remaining quarter holds the counts. */
+    static const bool free_index = [] {
+        const char* p = std::getenv("RADIANCE_KV_FREE_INDEX");
+        return p && p[0] == '1' && p[1] == '\0';
+    }();
+    int free_at = 0;
+    if (free_index && bbytes == 528 && M >= 4 && slots >= 16384 &&
+        slots <= kThreads * kFreeTile && entries <= slots / 4) {
+        free_at = (int)kv_pow2ceil(entries);
+        const int tiles = (slots + kFreeTile - 1) / kFreeTile;
+        const int rc = GEN_EMIT(stream, kv_free_tiles, dim3(tiles), dim3(kThreads), 0,
+                                (int32_t*)slot_block, (int32_t*)slot_state, (int32_t*)ctl,
+                                (int32_t*)miss_slot, (int32_t*)miss_block + free_at, slots, sst_ld);
+        if (rc != RAD_OK) return rc;
+    }
     return GEN_EMIT(stream, kv_resolve_kernel, dim3(1), dim3(kThreads),
                     (uint32_t)(cap + ecache) * sizeof(int),
                     (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                     (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
                     (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
-                    bbytes, sst_ld, cap, ecache);
+                    bbytes, sst_ld, cap, ecache, free_at);
 }
 
 /* ============================================================== the plugin ABI entry point */
