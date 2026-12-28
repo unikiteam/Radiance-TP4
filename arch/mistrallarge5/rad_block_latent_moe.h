@@ -1017,23 +1017,84 @@ struct NemoChonkMoe {
                !op_add_slice && !op_add && !op_trunk_ar;
     }
 
-    /* The caller forked lane 1 before issuing the mixer junction on lane 0. Keep the serial
-     * issue order and the full-height kernels. The two joins in the middle form a barrier:
-     * lane 0 acquires the projected latent and lane 1 acquires the post-mixer activation.
-     * All reductions AND the row-sharded router's all-gathers remain ordered on lane 0. */
-    bool step_bf16_prefill(RadCtx* c, const RadBatch* batch) const {
+    /* Declare-time check only. A protected expert may be present on just one EP
+     * rank. That rank must reject mode 2, never silently change collective order. */
+    bool can_overlap_shared_ar() const {
+        return moe.op_ar && !moe.ar_out && !moe.op_sgate && !moe.op_pgu &&
+               !moe.op_combine && !moe.op_moe_ar && !moe.op_shared_ar && !moe.op_add &&
+               !moe.op_gram_gu && !moe.c.calib_exp_hook.fn;
+    }
+
+    /* Mode 2: project shared beside the router, then reduce shared beside both
+     * routed GEMMs. All ranks issue router gathers -> shared AR -> latent AR on
+     * lane 0, even when a rank could not create its second stream. */
+    bool step_shared_ar_prefill(RadCtx* c, int64_t T, bool parallel) const {
+        parallel = parallel && rad_lane(c, 1) == RAD_OK;
+        step_shared(c, T);
+        if (parallel && rad_lane(c, 0) != RAD_OK) {
+            rad_step_fail(c, "mistrallarge5: BF16 shared projection lane failed");
+            return false;
+        }
+        struct Fork {
+            const NemoChonkMoe* layer;
+            int64_t rows;
+            bool parallel;
+            bool issued;
+        } f{this, T, parallel, false};
+        MoeQ::Beside fork;
+        fork.arg = &f;
+        fork.fn = [](RadCtx* ctx, void* arg) {
+            Fork& a = *static_cast<Fork*>(arg);
+            /* The shared result is ready on lane 1; the router and scatter are
+             * ready on lane 0. Hand off both before launching the reduction. */
+            if (a.parallel && (rad_lane_join(ctx, 1, 0) != RAD_OK ||
+                               rad_lane_join(ctx, 0, 1) != RAD_OK)) {
+                rad_step_fail(ctx, "mistrallarge5: BF16 expert fork failed");
+                return;
+            }
+            const auto& l = *a.layer;
+            RAD_ISSUE_N(ctx, l.op_shared_ar, a.rows * l.s.embd, brows(l.w.sout, a.rows), RAD_NONE);
+            a.parallel = a.parallel && rad_lane(ctx, 1) == RAD_OK;
+            a.issued = true;
+        };
+        /* Same uncut, unmasked single pass as MoeQ::step. Defer the latent
+         * reduction until the gather on lane 1 has written the whole latent. */
+        moe.vl_mask_ = nullptr;
+        moe.split_tok = nullptr;
+        moe.pass(c, T, 0, T, false, nullptr, false, &fork);
+        if (!f.issued || (f.parallel &&
+                (rad_lane(c, 0) != RAD_OK || rad_lane_join(c, 1, 0) != RAD_OK))) {
+            rad_step_fail(c, "mistrallarge5: BF16 routed expert join failed");
+            return false;
+        }
+        moe.issue_ar(c, 0, T, false);
+        moe.route_report(c);
+        step_routed_ar_norm(c, T);
+        step_routed_finish(c, T);
+        return true;
+    }
+
+    /* The caller forked lane 1 before issuing the mixer junction on lane 0. Keep
+     * full-height kernels. The two joins in the middle form a barrier: lane 0
+     * acquires the projected latent and lane 1 the post-mixer activation. */
+    bool step_bf16_prefill(RadCtx* c, const RadBatch* batch, int mode, bool forked) const {
         const int64_t T = batch->n_tok;
-        if (rad_lane(c, 1) != RAD_OK) {    /* lazy stream creation failed, no work in flight */
+        /* Only the common batch size can select the reduction order at runtime.
+         * Multiple passes leave every router and both reductions in mode 1. */
+        const bool overlap_ar = mode == 2 && T <= moe.c.rows;
+        const bool parallel = forked && rad_lane(c, 1) == RAD_OK;
+        if (!parallel && !overlap_ar) {
             step(c, batch);
             return true;
         }
         fc1.step(c, w.shortcut, w.lat.x, T);
         lat_q.step(c, T);
-        if (rad_lane(c, 0) != RAD_OK || rad_lane_join(c, 1, 0) != RAD_OK ||
-            rad_lane_join(c, 0, 1) != RAD_OK) {
+        if (parallel && (rad_lane(c, 0) != RAD_OK || rad_lane_join(c, 1, 0) != RAD_OK ||
+                         rad_lane_join(c, 0, 1) != RAD_OK)) {
             rad_step_fail(c, "mistrallarge5: BF16 shortcut projection join failed");
             return false;
         }
+        if (overlap_ar) return step_shared_ar_prefill(c, T, parallel);
         moe.step(c, batch);
         step_routed_ar_norm(c, T);
         step_routed_finish(c, T);

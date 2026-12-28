@@ -807,8 +807,12 @@ struct MoeQ {
                    bool ext_scatter = false) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
+    /* before_experts is a separate scheduling seam after scatter and prefetch, before
+     * either expert GEMM. Only Nano uses it, on a single full-height pass with own_ar=false.
+     * Its caller owns the lane switch, the subsequent join and the routed reduction. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr, bool ext_scatter = false) const;
+              const Beside* beside = nullptr, bool ext_scatter = false,
+              const Beside* before_experts = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
@@ -2883,7 +2887,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside, bool ext_scatter) const {
+                       const Beside* beside, bool ext_scatter, const Beside* before_experts) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -3035,6 +3039,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
+    if (before_experts && before_experts->fn) before_experts->fn(c_, before_experts->arg);
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
      * `eoff` sliced at its base, as the protected experts' pair does, and its own class runs --
      * the handles of a (cohort, class) run are consecutive, so class q's first entry is the place

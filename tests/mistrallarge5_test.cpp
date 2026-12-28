@@ -1929,31 +1929,36 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
     }
 }
 
+namespace {
+struct PrefillEnv {
+    const char* key;
+    std::string value;
+    bool had;
+    PrefillEnv(const char* k, const char* v) : key(k), had(std::getenv(k) != nullptr) {
+        if (had) value = std::getenv(k);
+        setenv(key, v, 1);
+    }
+    ~PrefillEnv() {
+        if (had) setenv(key, value.c_str(), 1);
+        else unsetenv(key);
+    }
+};
+}  // namespace
+
 /* Exercise the 72-sublayer native model with row-sharded routing, streamed prefill and MTP.
  * Every op, operand and band must still match serial execution, including both all-gathers. */
 TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
-    struct Env {
-        const char* key;
-        std::string value;
-        bool had;
-        Env(const char* k, const char* v) : key(k), had(std::getenv(k) != nullptr) {
-            if (had) value = std::getenv(k);
-            setenv(key, v, 1);
-        }
-        ~Env() {
-            if (had) setenv(key, value.c_str(), 1);
-            else unsetenv(key);
-        }
-    };
+    using Env = PrefillEnv;
     Env mirror("RAD_NEMO_SHARED_MIRROR", "1"), stripe("RAD_NEMO_INDEX_SHARD", "0"),
         distributed("RAD_NEMO_DISTRIBUTED", "0"), rows("RADIANCE_DSA_ROW_SHARD", "1"),
         dual("RADIANCE_ML5_DUAL_LANE", "1"), fuse("RADIANCE_ML5_WRN_FUSE", "1"),
-        enabled("RADIANCE_NEMO_BF16_PREFILL", "1");
+        whole("RADIANCE_ML5_MOE_ROWS", "0");
     Chonk f;
     f.release();
     f.kv.set("mtp.dsa.fp8_kv_cache", "0");
     f.kv.set("mtp.dsa.n_heads", "4");
-    for (int rank = 0; rank < 4; ++rank) {
+    for (int mode : {1, 2}) for (int rank = 0; rank < 4; ++rank) {
+        Env enabled("RADIANCE_NEMO_BF16_PREFILL", mode == 2 ? "2" : "1");
         RadBuilder b;
         native_encs(b);
         RadBuildCtx ctx = build_ctx(rank, 4);
@@ -1988,14 +1993,26 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
         CHECK_PASSES(b, p);
         const auto& c = *p[0];
         CHECK_EQ(c.lane, 0);
-        REQUIRE_EQ(c.joins.size(), (size_t)m.s.n_moe * 4);
+        REQUIRE_EQ(m.bf16_mode, mode);
+        const size_t joins = mode == 2 ? 6 : 4;
+        REQUIRE_EQ(c.joins.size(), (size_t)m.s.n_moe * joins);
         for (size_t j = 0; j < c.joins.size(); j += 2) {
             const auto& a = c.joins[j];
             const auto& z = c.joins[j + 1];
             CHECK(a.from == 0 && a.to == 1 && z.from == 1 && z.to == 0);
             REQUIRE(a.at < z.at && z.at < c.issues.size());
-            const bool shared = j % 4 != 0;
-            CHECK(b.op_of(c.issues[shared ? z.at : a.at].op)->op == "all_reduce");
+            const bool shared = j % joins == 2, expert = j % joins == 4;
+            if (!shared || mode == 1) {
+                const auto& ar = c.issues[shared ? z.at : a.at];
+                CHECK(b.op_of(ar.op)->op == "all_reduce");
+                CHECK_EQ(ar.lane, 0);
+            }
+            if (expert) {
+                CHECK_EQ(c.issues[a.at].n, 4096 * 3072);
+                CHECK_EQ(c.issues[z.at].n, 4096 * 768);
+                CHECK(b.op_of(c.issues[z.at].op)->op == "all_reduce");
+                CHECK_EQ(c.issues[z.at].lane, 0);
+            }
             int moved = 0, gathers = 0;
             std::set<rad_buf> used[2];
             for (size_t i = a.at; i < z.at; ++i) {
@@ -2005,14 +2022,19 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
                 if (r.lane) {
                     ++moved;
                     CHECK(r.op >= (rad_op)b.lane1_w0 && r.op <= (rad_op)b.lane1_w1);
-                    CHECK(name == "gemm_nt" || name == "quant_act_fp8" || name == "relu2_clamped");
+                    CHECK(name != "all_reduce" && name != "all_gather");
+                    if (!expert)
+                        CHECK(name == "gemm_nt" || name == "quant_act_fp8" || name == "relu2_clamped");
                 }
                 for (const auto& x : r.opd) if (x.kind == RAD_OPK_BUF) {
                     used[r.lane].insert(x.handle);
                     if (r.lane) CHECK(rad_fake::in(b.concurrent, x.handle));
                 }
             }
-            CHECK_EQ(moved, shared ? 3 : 2);
+            if (expert) {
+                CHECK(moved >= 3);
+                CHECK_EQ((size_t)moved + 1, z.at - a.at);
+            } else CHECK_EQ(moved, shared ? 3 : 2);
             CHECK_EQ(gathers, shared ? 2 : 0);
             for (rad_buf x : used[1]) CHECK(!used[0].count(x));
         }
@@ -2033,6 +2055,44 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
         check_serial({ pf.get() });
         pf->b.ckpt_cut = 0;
         pf->b.ckpt_cu = nullptr;
+        if (mode == 2) {
+            /* Simulate one rank missing the fork. All collective calls must
+             * remain in the very same order as the parallel peers. */
+            for (const auto& layer : m.layers) {
+                if (!layer.bf16_prefill) continue;
+                RadCtx parallel{}, serial{};
+                for (RadCtx* ctxp : {&parallel, &serial}) {
+                    ctxp->b = &b;
+                    ctxp->rank = rank;
+                    ctxp->world = 4;
+                    ctxp->batch = &pf->b;
+                    REQUIRE(layer.moe.step_bf16_prefill(ctxp, &pf->b, 2, ctxp == &parallel));
+                    CHECK(ctxp->step_fail.empty());
+                    CHECK_EQ(ctxp->lane, 0);
+                }
+                CHECK(!parallel.joins.empty() && serial.joins.empty());
+                REQUIRE_EQ(parallel.issues.size(), serial.issues.size());
+                for (size_t i = 0; i < serial.issues.size(); ++i) {
+                    const auto& issue = serial.issues[i];
+                    CHECK_EQ(issue.lane, 0);
+                    CHECK_EQ(issue.op, parallel.issues[i].op);
+                    CHECK_EQ(issue.n, parallel.issues[i].n);
+                }
+                break;
+            }
+            /* A second router pass must never inherit the expert lane. */
+            Env split("RADIANCE_ML5_MOE_ROWS", "2048");
+            RadBuilder multi;
+            native_encs(multi);
+            REQUIRE_EQ(mistrallarge5::declare(&multi, f.meta(), &ctx), RAD_OK);
+            auto passes = run_passes(multi, mistrallarge5::step, { pf.get() }, rank, 4);
+            CHECK_PASSES(multi, passes);
+            CHECK_EQ(passes[0]->joins.size(), c.joins.size() / 6 * 4);
+            for (const auto& issue : passes[0]->issues) {
+                const auto& name = multi.op_of(issue.op)->op;
+                if (name == "all_reduce" || name == "all_gather") CHECK_EQ(issue.lane, 0);
+            }
+        }
         /* Re-declaring replaces this rank's model. Use the same input tensors for comparison. */
         Env off("RADIANCE_NEMO_BF16_PREFILL", "0");
         RadBuilder serial;
@@ -2043,9 +2103,17 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
         CHECK_PASSES(serial, ref);
         CHECK(ref[0]->joins.empty());
         REQUIRE_EQ(c.issues.size(), ref[0]->issues.size());
-        for (size_t i = 0; i < c.issues.size(); ++i) {
-            const auto& x = c.issues[i];
-            const auto& y = ref[0]->issues[i];
+        /* Mode 2 moves the shared work ahead. Compare every op's ordered calls,
+         * including the full-height operand shapes, against the serial schedule. */
+        auto observed = c.issues, expected = ref[0]->issues;
+        if (mode == 2) {
+            auto by_op = [](const RecIssue& a, const RecIssue& b) { return a.op < b.op; };
+            std::stable_sort(observed.begin(), observed.end(), by_op);
+            std::stable_sort(expected.begin(), expected.end(), by_op);
+        }
+        for (size_t i = 0; i < observed.size(); ++i) {
+            const auto& x = observed[i];
+            const auto& y = expected[i];
             REQUIRE(x.op == y.op && x.n == y.n && x.opd.size() == y.opd.size());
             CHECK_EQ(y.lane, 0);
             for (size_t k = 0; k < x.opd.size(); ++k) {
@@ -2055,6 +2123,72 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
                       a.raw == d.raw && a.offset == d.offset && a.rows == d.rows && a.cols == d.cols);
             }
         }
+    }
+}
+
+/* Only rank 0 owns experts 8 and 9. Two protected experts leave an even
+ * MXFP4 table. Mode 1 can serve this checkpoint; mode 2 has to reject it
+ * before one rank issues the latent reduction ahead of the others. */
+TEST(mistrallarge5_tp4_bf16_prefill_rejects_asymmetric_experts) {
+    PrefillEnv mode("RADIANCE_NEMO_BF16_PREFILL", "2"),
+        dual("RADIANCE_ML5_DUAL_LANE", "1"), fuse("RADIANCE_ML5_WRN_FUSE", "1"),
+        rows("RADIANCE_ML5_MOE_ROWS", "0");
+    Chonk f;
+    auto config = [](int rank) {
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        ctx.max_spec = 0;
+        ctx.max_tok = 4096;
+        ctx.max_ctx = 8192;
+        return ctx;
+    };
+    auto mixed = [](RadBuilder& b) {
+        native_encs(b);
+        for (const char* name : {"ffn_gate_up_exps.8.weight", "ffn_down_exps.8.weight",
+                                 "ffn_gate_up_exps.9.weight", "ffn_down_exps.9.weight"})
+            b.encs.insert(b.encs.begin(), { name, rad_enc_plain(RAD_BF16) });
+    };
+    {
+        PrefillEnv fallback("RADIANCE_NEMO_BF16_PREFILL", "1");
+        auto ctx = config(0);
+        RadBuilder b;
+        mixed(b);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        for (const auto& layer : mistrallarge5::models[0]->layers)
+            if (layer.bl.ffn == 'E') CHECK(layer.moe.moe.op_pgu != 0);
+    }
+    for (int rank = 0; rank < 4; ++rank) {
+        auto ctx = config(rank);
+        RadBuilder b;
+        mixed(b);
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx),
+                 rank == 0 ? RAD_E_UNSUPPORTED : RAD_OK);
+    }
+    for (int failure : {0, 1, 2}) {
+        auto ctx = config(0);
+        if (failure == 0) ctx.expert_file_tier = 1;
+        if (failure == 1) ctx.tp_wire_lossy = 1;
+        if (failure == 2) ctx.max_seqs = 2048;
+        RadBuilder b;
+        native_encs(b);
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    /* Sizing probes below the prefill threshold neither enable the extra
+     * overlap nor replace the active model. Keep the same buffer inventory. */
+    auto ctx = config(0);
+    RadBuilder live;
+    native_encs(live);
+    REQUIRE_EQ(mistrallarge5::declare(&live, f.meta(), &ctx), RAD_OK);
+    const auto* active = mistrallarge5::models[0].get();
+    REQUIRE_EQ(active->bf16_mode, 2);
+    ctx.shape_probe = 1;
+    for (int rows : {256, 1024}) {
+        ctx.max_tok = rows;
+        RadBuilder probe;
+        native_encs(probe);
+        REQUIRE_EQ(mistrallarge5::declare(&probe, f.meta(), &ctx), RAD_OK);
+        CHECK(mistrallarge5::models[0].get() == active);
+        CHECK_EQ(probe.bufs.size(), live.bufs.size());
+        CHECK_EQ(active->bf16_mode, 2);
     }
 }
 

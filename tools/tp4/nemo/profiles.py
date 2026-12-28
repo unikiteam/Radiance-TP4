@@ -7,11 +7,13 @@ HERE = Path(__file__).resolve().parent
 BASE = HERE.parents[2] / "configs/concurrency/nemo-interactive.yaml"
 ENV = HERE / "nemo-interactive.env"
 EXPERIMENTS = {
-    "m2-stream-keys": "RADIANCE_NEMO_STREAM_KEYS=1",
-    "m2-bf16-prefill": "RADIANCE_NEMO_BF16_PREFILL=1",
-    "m2-mtp-rows": "RADIANCE_NEMO_MTP_ROWS=1",
-    "m2-balanced-rows": "RADIANCE_NEMO_BALANCED_ROWS=1",
-    "m2-mixed-200": "RADIANCE_NEMO_MIXED_MS=200",
+    "m2-stream-keys": ("RADIANCE_NEMO_STREAM_KEYS=1",),
+    "m2-bf16-prefill": ("RADIANCE_NEMO_BF16_PREFILL=1",),
+    "m2-shared-ar": ("RADIANCE_NEMO_BF16_PREFILL=2",),
+    "m2-mtp-rows": ("RADIANCE_NEMO_MTP_ROWS=1",),
+    "m2-balanced-rows": ("RADIANCE_NEMO_BALANCED_ROWS=1",),
+    "m2-mixed-200": ("RADIANCE_NEMO_MIXED_MS=200",),
+    "m2-shared-ar-keys": ("RADIANCE_NEMO_BF16_PREFILL=2", "RADIANCE_NEMO_STREAM_KEYS=1"),
 }
 DEPTH = "    num-speculative-tokens: 2\n"
 
@@ -64,7 +66,7 @@ def main(argv=None):
     parser.add_argument("--base", type=Path, default=BASE)
     parser.add_argument("--env", type=Path, default=ENV)
     parser.add_argument("--out", type=Path, required=True, help="directory for generated trials")
-    parser.add_argument("--experimental", action="store_true", help="add five isolated MTP2 engine trials")
+    parser.add_argument("--experimental", action="store_true", help="add isolated MTP2 engine trials")
     parser.add_argument("--check", action="store_true", help="compare generated files without writing")
     parser.add_argument("--vocab", type=Path, help="optionally check the .rad-derived ranking")
     args = parser.parse_args(argv)
@@ -72,7 +74,7 @@ def main(argv=None):
         validate_vocab(args.vocab)
     yaml = args.base.read_text()
     env = args.env.read_bytes()
-    experimental_keys = {item.split("=")[0].encode() for item in EXPERIMENTS.values()}
+    experimental_keys = {item.split("=")[0].encode() for flags in EXPERIMENTS.values() for item in flags}
     if any(line.split(b"=", 1)[0].strip() in experimental_keys for line in env.splitlines()):
         raise ValueError("base environment must not include experimental flags")
     if (yaml.count(DEPTH) != 1 or "    draft-" in yaml or "    plugin-options:" in yaml
@@ -90,7 +92,7 @@ def main(argv=None):
         spec = VARIANTS.get(name, VARIANTS["m2"])
         runtime = env
         if name in EXPERIMENTS:
-            runtime = env.rstrip(b"\n") + b"\n" + EXPERIMENTS[name].encode() + b"\n"
+            runtime = env.rstrip(b"\n") + b"\n" + "\n".join(EXPERIMENTS[name]).encode() + b"\n"
         dest = args.out / name
         config = yaml.replace(DEPTH, settings(*spec)).encode()
         for filename, payload in (("runtime.env", runtime), ("serve.yaml", config)):

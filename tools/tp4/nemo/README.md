@@ -44,11 +44,13 @@ Use a fresh output directory to avoid mixing experiments from different builds.
 | m4vas | m4va with the suffix selector |
 | m4va32, m4va64 | m4va with 32,768 and 65,536 shortlist rows |
 
-`--experimental` adds five separate m2 trials. Each sets only the indicated extra switch.
+`--experimental` adds six individual MTP2 trials and a combined profile.
 
 | Trial | Switch |
 | --- | --- |
 | m2-bf16-prefill | `RADIANCE_NEMO_BF16_PREFILL=1` |
+| m2-shared-ar | `RADIANCE_NEMO_BF16_PREFILL=2` |
+| m2-shared-ar-keys | `RADIANCE_NEMO_BF16_PREFILL=2` and `RADIANCE_NEMO_STREAM_KEYS=1` |
 | m2-mtp-rows | `RADIANCE_NEMO_MTP_ROWS=1` |
 | m2-balanced-rows | `RADIANCE_NEMO_BALANCED_ROWS=1` |
 | m2-mixed-200 | `RADIANCE_NEMO_MIXED_MS=200` |
@@ -84,17 +86,26 @@ Every trial keeps these limits. A long request that lacks budget waits on its ex
 
 ### Native BF16 prefill
 
-In a 4,096-token host recording, each of Nano's 28 shortcut MoE blocks offered two
+In mode 1, each of Nano's 28 shortcut MoE blocks offers two
 opportunities to overlap work. The shortcut projection and activation quantization can run
 during the mixer reduction. The shared MLP can then run alongside the routed experts.
 The two router gathers and all reductions stay in their original order on lane 0.
 The model declares concurrent buffer lifetimes for the lane 1 work. Check free VRAM and
 decode performance after the first prefill creates the second queue.
 
-This path requires the native 3,072-wide BF16 trunk with 768-wide latent projections,
+Mode 2 (`m2-shared-ar`) keeps the shortcut projection overlap. It runs the shared
+expert beside routing, then overlaps the shared expert's 24 MiB all-reduce at
+4,096 tokens with the two routed expert matrix multiplications. The router gathers,
+shared reduction and latent reduction all run on lane 0 in that order. Each reduction
+keeps its own rank order and rounding. A chunk requiring multiple routing passes uses
+mode 1. The setting is process-wide. Set it consistently across all four ranks.
+
+Both modes require the native 3,072-wide BF16 trunk with 768-wide latent projections,
 MXFP4 experts, exact TP4 and a pure text prefill of at least 2,048 rows in multiples of 16.
 Mixed batches, internal checkpoint cuts, adapters, media, steering and drafts use the
-existing path. Calibration, weight prefetch and DFlash also disable the optimization.
+existing path. Mode 1 falls back during calibration, weight prefetch and DFlash.
+Mode 2 rejects incompatible configurations at initialization, including file-tier
+experts and protected experts on any rank, because all ranks must agree on reduction order.
 
 ### Long-history scoring
 

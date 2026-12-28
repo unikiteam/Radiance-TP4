@@ -32,12 +32,26 @@ class ProfileTests(unittest.TestCase):
     def test_experiments(self):
         p.main(self.args + ["--experimental"])
         p.main(self.args + ["--check", "--experimental"])
-        for name, flag in p.EXPERIMENTS.items():
+        for name, flags in p.EXPERIMENTS.items():
             self.assertEqual((self.out / name / "serve.yaml").read_bytes(), p.BASE.read_bytes())
             lines = (self.out / name / "runtime.env").read_text().splitlines()
-            self.assertEqual(lines, p.ENV.read_text().splitlines() + [flag])
+            self.assertEqual(lines, p.ENV.read_text().splitlines() + list(flags))
         with self.assertRaisesRegex(ValueError, "experimental flags"):
             p.main(self.args + ["--env", str(self.out / name / "runtime.env")])
+
+    def test_combined_preserves_the_deployed_control(self):
+        p.main(self.args + ["--experimental"])
+        trial = self.out / "m2-shared-ar-keys"
+        self.assertEqual((trial / "serve.yaml").read_bytes(), p.BASE.read_bytes())
+        self.assertEqual((trial / "runtime.env").read_text().splitlines(),
+                         p.ENV.read_text().splitlines() +
+                         ["RADIANCE_NEMO_BF16_PREFILL=2", "RADIANCE_NEMO_STREAM_KEYS=1"])
+        for flag in p.EXPERIMENTS[trial.name]:
+            key = flag.split("=")[0]
+            modified = self.out / "modified.env"
+            modified.write_text(p.ENV.read_text().rstrip() + "\n" + key + "=0\n")
+            with self.assertRaisesRegex(ValueError, "experimental flags"):
+                p.main(self.args + ["--env", str(modified)])
 
     def test_changed_limits_fail(self):
         bad = self.out / "broken.yaml"

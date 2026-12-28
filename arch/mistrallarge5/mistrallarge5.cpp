@@ -477,6 +477,7 @@ struct Model {
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
     bool    dual_lane = false;
+    int     bf16_mode = 0;
     bool    lane1_overlap = false;
     bool    weight_pf = false;
     bool    fin_active = false;
@@ -1417,10 +1418,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * router collectives and independently reduced shared experts. Only its local GEMMs and
      * activations can move to lane 1. Never create a second queue on behalf of decode. */
     const char* bf16_env = std::getenv("RADIANCE_NEMO_BF16_PREFILL");
-    const bool bf16_prefill = bf16_env && !std::strcmp(bf16_env, "1") && dual_lane_env &&
+    const int requested = !bf16_env ? 0 : !std::strcmp(bf16_env, "2") ? 2 :
+                          !std::strcmp(bf16_env, "1") ? 1 : 0;
+    const bool bf16_prefill = requested && dual_lane_env &&
         std::strcmp(overlap_opt, "off") && lane1_win && !m.lane1_overlap && wrn_fuse &&
         g.world == 4 && g.wire_exact && g.w_bf16 && g.n_embd == 3072 && g.max_tok >= 2048 &&
         m.moe_shape.latent == 768 && !ctx->cvec && !m.calib_out_dir && !m.want_df && !m.weight_pf;
+    /* Mode 2 swaps two differently sized all-reduces. Fail the build rather
+     * than letting one rank silently select a different communication order. */
+    if (requested == 2 && g.max_tok >= 2048 && (!bf16_prefill || ctx->expert_file_tier)) {
+        fprintf(stderr, "mistrallarge5: RADIANCE_NEMO_BF16_PREFILL=2 requires the native "
+                        "BF16 Nano TP4 prefill path with exact transfers, dual lanes, "
+                        "fused residuals and no file-tier experts (rank %d)\n", ctx->rank);
+        return RAD_E_UNSUPPORTED;
+    }
     bool bf16_active = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         Layer& lay = m.layers[li];
@@ -1501,6 +1512,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.bf16_prefill = true;
                     bf16_active = true;
                 }
+                if (requested == 2 && bf16_prefill &&
+                    (!lay.bf16_prefill || !lay.moe.can_overlap_shared_ar() ||
+                     lay.moe.moe.c.rows != NemoChonkMoe::pass_rows(g, m.moe_cfg) ||
+                     lay.ffn_junc.arw_rows >= 2048)) {
+                    fprintf(stderr, "mistrallarge5: RADIANCE_NEMO_BF16_PREFILL=2 requires "
+                                    "uniform MXFP4 experts and standalone shared and latent "
+                                    "reductions on every rank (rank %d, layer %d)\n", ctx->rank, j);
+                    return RAD_E_UNSUPPORTED;
+                }
                 if (!m.lane1_overlap && lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
                     m.dual_lane = true;
                     if (lay.moe.op_ar_gather_ln) {
@@ -1544,10 +1564,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (bf16_active) {
         /* All lane-1 operands across both forks. This extends only their arena lifetimes,
          * and keeps the original declaration, bucket sizes and arithmetic for every op. */
+        m.bf16_mode = requested;
         const auto& w = m.moe_wire;
         for (rad_buf buf : {w.shortcut.x, w.lat.x, w.lat.q, w.lat.s, w.in.x, w.sup,
                             w.sff.x, w.sout})
             if (buf) RAD_ARCH_TRY(rad_buf_concurrent(b, buf));
+        if (m.bf16_mode == 2) {
+            /* The scatter stays on lane 0. Both expert GEMMs, activation and the
+             * gather can run on lane 1, for every distinct local expert width. */
+            for (rad_buf buf : {w.moe.ew, w.moe.sorted, w.moe.inv, w.moe.eoff, w.moe.edn})
+                if (buf) RAD_ARCH_TRY(rad_buf_concurrent(b, buf));
+            for (const auto& entry : m.moe_exp_wires) {
+                const auto& e = entry.second;
+                for (rad_buf buf : {e.egu, e.eff.x, e.eff.q, e.eff.s})
+                    if (buf) RAD_ARCH_TRY(rad_buf_concurrent(b, buf));
+            }
+        }
     }
     if (m.dual_lane) {
         const rad_buf cbufs[] = {
@@ -1737,6 +1769,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
+    const int bf16_mode = m.bf16_mode;
     const bool pure_prefill = batch->phase == RAD_PHASE_PREFILL && T >= 2048 && T % 16 == 0 &&
         !batch->n_tok_decode && !batch->n_seq_decode && !batch->n_spec && !batch->ckpt_cut &&
         !batch->lora_slot && !batch->control_vector && !batch->n_mm_rows && !batch->vl_mask;
@@ -1769,12 +1802,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            if (l.bf16_prefill && pure_prefill && !l.ffn_junc.takes_arw(T) &&
-                rad_lane_join(c, 0, 1) == RAD_OK) {
+            if (bf16_mode && l.bf16_prefill && pure_prefill && !l.ffn_junc.takes_arw(T)) {
+                const bool forked = rad_lane_join(c, 0, 1) == RAD_OK;
                 /* Fork BEFORE the junction: lane 1 can project the pre-mixer shortcut while
                  * lane 0 reduces the mixer and writes the shared expert's input. */
                 l.ffn_junc.step(c, T);
-                if (!l.moe.step_bf16_prefill(c, batch)) return;
+                if (!l.moe.step_bf16_prefill(c, batch, bf16_mode, forked)) return;
             } else if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
