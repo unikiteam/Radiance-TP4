@@ -8,15 +8,13 @@ Each comparison uses **252k input tokens per request**. Prefill measures how fas
 
 | Model | What we measured | Before | After | Gain |
 | --- | --- | ---: | ---: | ---: |
-| [NemoChonk Nano](docs/tp4/interactive-213.md) | Prefill, one request | 3,420 tok/s | **10,385 tok/s** | **3.04×** |
-| NemoChonk Nano | Decode, one request | 57.4 tok/s | **99.6 tok/s** | **1.74×** |
+| [NemoChonk Nano](docs/tp4/interactive-213.md#nano-production-comparison) | Prefill, one request | 3,420 tok/s | **10,942 tok/s** | **3.20×** |
+| NemoChonk Nano | Decode, one request | 57.4 tok/s | **146.9 tok/s** | **2.56×** |
 | [Qwen3.8 Flash-Next](docs/tp4/benchmarks.md#reserving-space-for-index-keys) | Concurrent decoders (12 requests) | 5 | **12** | **2.40×** |
 | [Muse Glimmer 1.5 30B](docs/tp4/benchmarks.md#muse-glimmer-15-30b) | Decode, two clients combined | 20.7 tok/s | **124.8 tok/s** | **6.03×** |
 | [DeepSeek V4.1 Flash](docs/tp4/benchmarks.md#reducing-pauses-during-prefill) | Prefill, one request | 3,421 tok/s | **5,031 tok/s** | **1.47×** |
 
-Upgrading Nano from 2.10.1 to 2.13 cut the wait for the first token from **73.7 to 24.3 seconds**. The other three models used earlier builds.
-
-In a [separate 2.13 test](docs/tp4/interactive-213.md#nano-follow-up-with-mtp2-and-exact-transfers), splitting Nano’s search across GPUs and overlapping communication with computation added **5% prefill** and **62% decode**. Decode reached 161.8 tok/s in that trial. We report the more conservative **143.8 tok/s** from a clean rebuild below. Both runs reproduced all 768 output tokens.
+Nano’s first token arrived in **23.0 seconds**, down from 73.7. We used the same uncached prompt and generated 512 tokens on both 2.10.1 and the tuned 2.13 build. On a [shorter 65k prompt](docs/tp4/interactive-213.md#nano-production-comparison), the tuned build reached **11,556 prefill** and **151.0 decode tokens/s**.
 
 ## Single request and concurrent throughput
 
@@ -24,12 +22,12 @@ In a [separate 2.13 test](docs/tp4/interactive-213.md#nano-follow-up-with-mtp2-a
 
 | Model | Prefill | First token | Decode | Clients | Combined decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| NemoChonk Nano | 11,032 | 22.8 s | 143.8 | **16** | **729.2** |
+| NemoChonk Nano | 10,942 | 23.0 s | 146.9 | **16** | **729.2** |
 | Qwen3.8 Flash-Next | 6,452 | 39.1 s | 163.1 | **16** | **797.8** |
 | Muse Glimmer 1.5 30B | 2,282 | 110.4 s | 66.4 | **2** | **124.8** |
 | DeepSeek V4.1 Flash | 5,374 | 46.9 s | 77.3 | **8** | **171.3** |
 
-Nano and DeepSeek use [experimental 2.13 builds](docs/tp4/interactive-213.md) that include patches beyond the [published engine](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189). We measured their concurrent rates in [timed windows](docs/tp4/interactive-213.md#concurrent-long-histories). Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
+Nano and DeepSeek use [experimental 2.13 builds](docs/tp4/interactive-213.md) that include patches beyond the [published engine](https://github.com/unikiteam/Radiance-TP4/tree/9caccee7eb44118cfe64eb4a200a7009eb2b8189). Their [concurrent rates](docs/tp4/interactive-213.md#concurrent-long-histories) come from timed runs before the latest Nano changes. Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
 
 [8k and 65k tests](docs/tp4/interactive-213.md) · [Full capacity benchmarks](docs/tp4/benchmarks.md#throughput-table-method) · [Capacity data (CSV)](docs/tp4/throughput.csv) · [Benchmark client](tools/tp4/README.md)
 
@@ -41,7 +39,7 @@ When that budget fills, [extra long requests wait](docs/tp4/interactive-213.md#c
 
 ## What we changed
 
-- **NemoChonk Nano** shares one copy of the FP8 KV cache in host RAM across all four GPUs. We used the native BF16 trunk with MXFP4 experts in every Nano test shown here.
+- **NemoChonk Nano** shares one FP8 KV cache in host RAM across four GPUs. We overlapped GPU communication with prefill and split the search for relevant tokens across the GPUs during long-context decode. All Nano tests here use the native BF16 trunk with MXFP4 experts.
 - **Flash-Next** reached 12 concurrent requests by reserving GPU memory for index keys. In a separate 16-client test, [sharing each KV head](docs/tp4/benchmarks.md#sharing-the-host-copy) between two GPUs let **all 16 finish** with a 48 GiB host cache. Private copies reached 13 before preemption.
 - **Glimmer** moved from one model on four GPUs to two replicas on two GPUs each. We also reduced the draft from 15 tokens to three and lowered the batch limit.
 - **DeepSeek** saves fewer checkpoints during long prompts and keeps the ones at conversation boundaries. With shared prefixes and larger caches, [56 returning requests](docs/tp4/benchmarks.md#keeping-conversations-resumable) spent **28 seconds** waiting for first tokens in total, down from 131.
