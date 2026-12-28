@@ -1929,4 +1929,133 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
     }
 }
 
+/* Exercise the 72-sublayer native model with row-sharded routing, streamed prefill and MTP.
+ * Every op, operand and band must still match serial execution, including both all-gathers. */
+TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
+    struct Env {
+        const char* key;
+        std::string value;
+        bool had;
+        Env(const char* k, const char* v) : key(k), had(std::getenv(k) != nullptr) {
+            if (had) value = std::getenv(k);
+            setenv(key, v, 1);
+        }
+        ~Env() {
+            if (had) setenv(key, value.c_str(), 1);
+            else unsetenv(key);
+        }
+    };
+    Env mirror("RAD_NEMO_SHARED_MIRROR", "1"), stripe("RAD_NEMO_INDEX_SHARD", "0"),
+        distributed("RAD_NEMO_DISTRIBUTED", "0"), rows("RADIANCE_DSA_ROW_SHARD", "1"),
+        dual("RADIANCE_ML5_DUAL_LANE", "1"), fuse("RADIANCE_ML5_WRN_FUSE", "1"),
+        enabled("RADIANCE_NEMO_BF16_PREFILL", "1");
+    Chonk f;
+    f.release();
+    f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+    f.kv.set("mtp.dsa.n_heads", "4");
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        ctx.max_spec = 2;
+        ctx.max_ctx = 262144;
+        ctx.max_tok = 4096;
+        ctx.max_seqs = 48;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.kv_resident_blocks = 1572864;
+        ctx.kv_host_tokens = 5767168;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto& m = *mistrallarge5::models[rank];
+        REQUIRE(m.have_mtp && !m.dual_lane && m.s.n_moe > 0);
+        for (const auto& l : m.layers) CHECK_EQ(l.bf16_prefill, l.bl.ffn == 'E');
+        auto pf = kit(b, {}, { 4096 });
+        auto small = kit(b, {}, { 1024 });
+        auto mixed = kit(b, { 1, 1 }, { 4094 });
+        auto ver = kit(b, std::vector<int>(8, 3), {});
+        auto his = history_pass(b, *ver);
+        auto draft = round_pass(b, 8, 2);
+        for (auto k : { pf.get(), small.get(), mixed.get(), ver.get(), his.get(), draft.get() }) {
+            k->table.assign((size_t)k->b.n_seq * ctx.max_ctx, 0);
+            for (auto& gb : k->kv) {
+                const int bs = rad_kv_block_size(&b, gb.group);
+                if (bs != 1 && bs != 16) continue;
+                gb.block_table = k->table.data();
+                gb.block_size = bs;
+                gb.max_blocks = gb.block_table_pitch = (int)ctx.max_ctx / bs;
+            }
+        }
+        auto p = run_passes(b, mistrallarge5::step, { pf.get() }, rank, 4);
+        CHECK_PASSES(b, p);
+        const auto& c = *p[0];
+        CHECK_EQ(c.lane, 0);
+        REQUIRE_EQ(c.joins.size(), (size_t)m.s.n_moe * 4);
+        for (size_t j = 0; j < c.joins.size(); j += 2) {
+            const auto& a = c.joins[j];
+            const auto& z = c.joins[j + 1];
+            CHECK(a.from == 0 && a.to == 1 && z.from == 1 && z.to == 0);
+            REQUIRE(a.at < z.at && z.at < c.issues.size());
+            const bool shared = j % 4 != 0;
+            CHECK(b.op_of(c.issues[shared ? z.at : a.at].op)->op == "all_reduce");
+            int moved = 0, gathers = 0;
+            std::set<rad_buf> used[2];
+            for (size_t i = a.at; i < z.at; ++i) {
+                const RecIssue& r = c.issues[i];
+                const auto& name = b.op_of(r.op)->op;
+                if (name == "all_gather") ++gathers;
+                if (r.lane) {
+                    ++moved;
+                    CHECK(r.op >= (rad_op)b.lane1_w0 && r.op <= (rad_op)b.lane1_w1);
+                    CHECK(name == "gemm_nt" || name == "quant_act_fp8" || name == "relu2_clamped");
+                }
+                for (const auto& x : r.opd) if (x.kind == RAD_OPK_BUF) {
+                    used[r.lane].insert(x.handle);
+                    if (r.lane) CHECK(rad_fake::in(b.concurrent, x.handle));
+                }
+            }
+            CHECK_EQ(moved, shared ? 3 : 2);
+            CHECK_EQ(gathers, shared ? 2 : 0);
+            for (rad_buf x : used[1]) CHECK(!used[0].count(x));
+        }
+        auto check_serial = [&](const std::vector<const Kit*>& passes) {
+            auto v = run_passes(b, mistrallarge5::step, passes, rank, 4);
+            CHECK_PASSES(b, v);
+            for (const auto& pass : v) {
+                CHECK(pass->joins.empty());
+                for (const auto& r : pass->issues) CHECK_EQ(r.lane, 0);
+            }
+        };
+        check_serial({ small.get() });
+        check_serial({ mixed.get() });
+        check_serial({ ver.get(), his.get(), draft.get() });
+        int32_t cut[3] = { 0, 2048, 4096 };
+        pf->b.ckpt_cut = cut[1];
+        pf->b.ckpt_cu = cut;
+        check_serial({ pf.get() });
+        pf->b.ckpt_cut = 0;
+        pf->b.ckpt_cu = nullptr;
+        /* Re-declaring replaces this rank's model. Use the same input tensors for comparison. */
+        Env off("RADIANCE_NEMO_BF16_PREFILL", "0");
+        RadBuilder serial;
+        native_encs(serial);
+        REQUIRE_EQ(mistrallarge5::declare(&serial, f.meta(), &ctx), RAD_OK);
+        for (const auto& l : mistrallarge5::models[rank]->layers) CHECK(!l.bf16_prefill);
+        auto ref = run_passes(serial, mistrallarge5::step, { pf.get() }, rank, 4);
+        CHECK_PASSES(serial, ref);
+        CHECK(ref[0]->joins.empty());
+        REQUIRE_EQ(c.issues.size(), ref[0]->issues.size());
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            const auto& x = c.issues[i];
+            const auto& y = ref[0]->issues[i];
+            REQUIRE(x.op == y.op && x.n == y.n && x.opd.size() == y.opd.size());
+            CHECK_EQ(y.lane, 0);
+            for (size_t k = 0; k < x.opd.size(); ++k) {
+                const auto& a = x.opd[k];
+                const auto& d = y.opd[k];
+                CHECK(a.kind == d.kind && a.dtype == d.dtype && a.handle == d.handle &&
+                      a.raw == d.raw && a.offset == d.offset && a.rows == d.rows && a.cols == d.cols);
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()

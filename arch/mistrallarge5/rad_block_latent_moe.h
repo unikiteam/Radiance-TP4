@@ -1006,6 +1006,50 @@ struct NemoChonkMoe {
      * MoE at the proposal rows, gathered to the front: rad_block_ml5_mtp.h). */
     void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
 
+    /* Native Nano only: distinct shortcut and shared inputs, distinct routed and shared
+     * outputs, BF16 projections, MXFP4 experts and a final, separate shared reduction. */
+    bool can_overlap_bf16() const {
+        return g.w_bf16 && moe.c.expert_mx && !cfg.calib && !op_fc1_qfp8 &&
+               fc1.w_dtype == RAD_BF16 && fc2.w_dtype == RAD_BF16 &&
+               shared.up.w_dtype == RAD_BF16 && shared.down.w_dtype == RAD_BF16 &&
+               w.shortcut.x && w.shortcut.x != w.in.x && w.out != w.sout &&
+               shared.out == w.sout && moe.op_ar && op_shared_ar &&
+               !op_add_slice && !op_add && !op_trunk_ar;
+    }
+
+    /* The caller forked lane 1 before issuing the mixer junction on lane 0. Keep the serial
+     * issue order and the full-height kernels. The two joins in the middle form a barrier:
+     * lane 0 acquires the projected latent and lane 1 acquires the post-mixer activation.
+     * All reductions AND the row-sharded router's all-gathers remain ordered on lane 0. */
+    bool step_bf16_prefill(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok;
+        if (rad_lane(c, 1) != RAD_OK) {    /* lazy stream creation failed, no work in flight */
+            step(c, batch);
+            return true;
+        }
+        fc1.step(c, w.shortcut, w.lat.x, T);
+        lat_q.step(c, T);
+        if (rad_lane(c, 0) != RAD_OK || rad_lane_join(c, 1, 0) != RAD_OK ||
+            rad_lane_join(c, 0, 1) != RAD_OK) {
+            rad_step_fail(c, "mistrallarge5: BF16 shortcut projection join failed");
+            return false;
+        }
+        moe.step(c, batch);
+        step_routed_ar_norm(c, T);
+        step_routed_finish(c, T);
+        if (rad_lane(c, 1) == RAD_OK) {
+            step_shared(c, T);
+            if (rad_lane(c, 0) != RAD_OK || rad_lane_join(c, 1, 0) != RAD_OK) {
+                rad_step_fail(c, "mistrallarge5: BF16 shared expert join failed");
+                return false;
+            }
+        } else {
+            step_shared(c, T);
+        }
+        RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
+        return true;
+    }
+
     /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
      *   1. step_routed_compute: reads w.shortcut, writes w.lat & w.moe.* (0 collectives)
      *   2. step_routed_ar_norm: reads w.moe.{edn,ew,inv/sorted} or w.lat.x, writes w.ln.* (1 AR)

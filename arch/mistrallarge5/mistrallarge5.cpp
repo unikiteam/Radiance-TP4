@@ -449,6 +449,7 @@ struct Layer {
     HcProject      proj{};
     rad_op         op_flush_ar = 0;
     bool           flush_write = false;
+    bool           bf16_prefill = false;
 };
 
 struct Model {
@@ -1412,6 +1413,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
     bool lane1_gather_sorted = false;
+    /* Separate from ML5's quantized dual-lane schedule. The native Nano has two additional
+     * router collectives and independently reduced shared experts. Only its local GEMMs and
+     * activations can move to lane 1. Never create a second queue on behalf of decode. */
+    const char* bf16_env = std::getenv("RADIANCE_NEMO_BF16_PREFILL");
+    const bool bf16_prefill = bf16_env && !std::strcmp(bf16_env, "1") && dual_lane_env &&
+        std::strcmp(overlap_opt, "off") && lane1_win && !m.lane1_overlap && wrn_fuse &&
+        g.world == 4 && g.wire_exact && g.w_bf16 && g.n_embd == 3072 && g.max_tok >= 2048 &&
+        m.moe_shape.latent == 768 && !ctx->cvec && !m.calib_out_dir && !m.want_df && !m.weight_pf;
+    bool bf16_active = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         Layer& lay = m.layers[li];
         const int l_idx = (int)li;
@@ -1486,6 +1496,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.has_probed_moe ? &lay.probed_moe : nullptr));
                 u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
                 ffn_reduce = lay.moe.needs_reduce();
+                if (bf16_prefill && lay.ffn_junc.op_red && lay.ffn_junc.op_wrn &&
+                    lay.moe.can_overlap_bf16()) {
+                    lay.bf16_prefill = true;
+                    bf16_active = true;
+                }
                 if (!m.lane1_overlap && lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
                     m.dual_lane = true;
                     if (lay.moe.op_ar_gather_ln) {
@@ -1525,6 +1540,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                    kRouterPrefetchBytes, kPrefetchBlocksVerify);
             }
         }
+    }
+    if (bf16_active) {
+        /* All lane-1 operands across both forks. This extends only their arena lifetimes,
+         * and keeps the original declaration, bucket sizes and arithmetic for every op. */
+        const auto& w = m.moe_wire;
+        for (rad_buf buf : {w.shortcut.x, w.lat.x, w.lat.q, w.lat.s, w.in.x, w.sup,
+                            w.sff.x, w.sout})
+            if (buf) RAD_ARCH_TRY(rad_buf_concurrent(b, buf));
     }
     if (m.dual_lane) {
         const rad_buf cbufs[] = {
@@ -1714,6 +1737,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
+    const bool pure_prefill = batch->phase == RAD_PHASE_PREFILL && T >= 2048 && T % 16 == 0 &&
+        !batch->n_tok_decode && !batch->n_seq_decode && !batch->n_spec && !batch->ckpt_cut &&
+        !batch->lora_slot && !batch->control_vector && !batch->n_mm_rows && !batch->vl_mask;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const bool ov = m.lane1_overlap && l.bl.ffn == 'E' && T <= 128;
@@ -1743,7 +1769,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
+            if (l.bf16_prefill && pure_prefill && !l.ffn_junc.takes_arw(T) &&
+                rad_lane_join(c, 0, 1) == RAD_OK) {
+                /* Fork BEFORE the junction: lane 1 can project the pre-mixer shortcut while
+                 * lane 0 reduces the mixer and writes the shared expert's input. */
+                l.ffn_junc.step(c, T);
+                if (!l.moe.step_bf16_prefill(c, batch)) return;
+            } else if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and
                  * routed outputs into the latent collective, then Overlap #2 runs the latent
