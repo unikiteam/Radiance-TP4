@@ -255,9 +255,7 @@ public:
     int64_t block_size() const { return block_size_; }
     int64_t checkpoint_interval() const { return interval_; }
     const std::vector<int32_t>& cached_groups() const { return groups_; }
-    /* Whether the host tier can hold this cache's entries. False when a cached group streams: its
-     * rows are addressed by the sequence's block ids, so entries stay in VRAM and are evicted
-     * whole (docs/KV-STREAMING.md §4.1). */
+    /* Every cached group, including any streamed mirror, needs an idle slot representation. */
     bool demotable() const { return demotable_; }
     /* Blocks of cached_groups()[i] in one entry: block_size() over that group's block size. */
     int64_t blocks_per_entry(size_t i) const { return i < per_.size() ? per_[i] : 0; }

@@ -116,9 +116,9 @@ int kvstream_apply(std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
             p.n_slots = p.n_blocks;
         }
         if (p.n_slots > p.n_blocks) p.n_slots = p.n_blocks;
-        /* A streamed group has no tier entry (its mirror is its tier), so replication, which
-         * describes the tier slot, does not apply. */
-        if (p.streamed()) p.replicated = false;
+        /* Ordinarily the mirror is the tier. Hy's opt-in archive keeps one copy
+         * outside the active block-id space, validated by TierExec::slot_layout. */
+        if (p.streamed() && !p.archive_mirror) p.replicated = false;
         /* An unbacked block id would be written past the layer stride: fluent wrong output, so
          * refuse here. RAD_E_INVAL, since RAD_E_STATE reads as "called in the wrong phase". */
         if (p.streamed()) {

@@ -163,7 +163,11 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
     const auto& base = ranks.front()->kv_groups[(size_t)group];
     const bool sdsa = base.name == "kv_sdsa_core";
     const bool qsa  = base.name == "kv_attn";
-    if ((!sdsa && !qsa) || base.layers.empty()) return RAD_E_INVAL;
+    const bool hy   = base.name == "kv_latent_sparse";
+    if ((!sdsa && !qsa && !hy) || base.layers.empty()) return RAD_E_INVAL;
+    // Hy4.1: [512 i8 codes | 4 f32 scales | 64 bf16 rotary] x four tokens.
+    const int64_t layer_bytes = hy ? 4 * 656 : sdsa ? 528 : 2064;
+    int hy_writers = 0;
     for (int r = 0; r < 4; ++r) {
         const auto& p = *ranks[(size_t)r];
         if ((size_t)group >= p.kv_groups.size()) return RAD_E_INVAL;
@@ -171,7 +175,10 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
         // Equal byte counts alone say nothing about whether two shards encode the same heads.
         if (g.zero || g.name != base.name || g.layers != base.layers || g.dense_read ||
             g.decl.kind != RAD_KV_FULL || g.decl.n_head_kv != 1 ||
-            g.bytes_per_block != (int64_t)g.layers.size() * (sdsa ? 528 : 2064) ||
+            g.bytes_per_block != (int64_t)g.layers.size() * layer_bytes ||
+            (hy && (!p.meta.arch_id || std::strcmp(p.meta.arch_id, "hyv4flash") != 0 ||
+                    !g.replicated || g.block_size != 4 || g.decl.dtype != RAD_I8 ||
+                    g.decl.head_dim != 288 || g.decl.state_dim[0] != 656)) ||
             (sdsa && (!g.replicated || g.block_size != 1 || g.decl.dtype != RAD_U8 ||
                       g.decl.head_dim != 264)) ||
             (qsa && (g.n_head_all != 2 || g.head_off != r / 2 || g.block_size != 4 ||
@@ -179,14 +186,17 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
             RAD_ERR("kv streaming: rank %d has an incompatible shared mirror layout", r);
             return RAD_E_INVAL;
         }
-        bool store = false;
+        int stores = 0;
         for (const auto& op : p.ops) {
             if (op.op == "qk_norm_rope_gate_kv_store_streamed") return RAD_E_INVAL;
             if (op.op != "kv_store_streamed") continue;
             long long marker = -1, heads = 0, dim = 0, bs = 0;
+            long long rope = 0;
+            op.base.get_i("rope_dim", &rope);
             const char* dtype = op.base.get_s("kv_dtype");
             if (!op.base.get_i("mirror_rank", &marker) || marker != r || op.bands.empty() ||
-                !op.base.get_i("head_dim", &dim) || dim != 256 ||
+                !op.base.get_i("head_dim", &dim) || dim != (hy ? 288 : 256) ||
+                rope != (hy ? 64 : 0) ||
                 !op.base.get_i("n_head_kv", &heads) || heads != 1 ||
                 !op.base.get_i("block_size", &bs) || bs != g.block_size ||
                 !dtype || std::strcmp(dtype, sdsa ? "fp8_ds" : "i8") != 0) {
@@ -200,11 +210,16 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
                     return RAD_E_UNSUPPORTED;
                 }
             }
-            store = true;
+            ++stores;
         }
-        if (!store) return RAD_E_INVAL;
+        if (!stores) return RAD_E_INVAL;
+        // A missing DFly writer on any rank would unbalance the peer collectives.
+        if (hy) {
+            if (r == 0) hy_writers = stores;
+            if (stores != hy_writers) return RAD_E_INVAL;
+        }
     }
-    *owners = sdsa ? std::vector<int>{0,0,0,0} : std::vector<int>{0,0,2,2};
+    *owners = qsa ? std::vector<int>{0,0,2,2} : std::vector<int>{0,0,0,0};
     return RAD_OK;
 }
 

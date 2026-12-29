@@ -155,6 +155,7 @@ struct KVGroupPlan {
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
+    bool        archive_mirror = false;  /* one additional CPU copy per idle tier entry */
     int64_t     head_off = -1;         /* rad_kv_group_head_span; -1 when unset */
     int64_t     n_head_all = -1;       /* global head count across all ranks; -1 when unset */
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
@@ -295,6 +296,7 @@ public:
         return stream_.alloc(plans_, max_ctx_, max_seqs_, host_alloc, kv_pool);
     }
     int  init_stream(RadStream s) { return stream_.init(plans_, s); }
+    int  invalidate_stream_for_restore(RadStream s) { return stream_.init(plans_, s, true); }
     void free_stream(MemAllocator& host_alloc) { stream_.release(host_alloc); }
     StreamStats stream_stats() const { return stream_.stats(plans_); }
     void note_stream_traffic(int64_t misses, int64_t bytes) {

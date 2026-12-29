@@ -2004,6 +2004,63 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
     }
 }
 
+TEST(hyv4flash_shared_latent_mirror_checks_all_trunk_and_draft_writers) {
+    RadKernelInfo info{};
+    info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
+    KernelRow row{};
+    row.info = &info;
+    Program programs[4];
+    std::vector<const Program*> ranks;
+    for (int r = 0; r < 4; ++r) {
+        auto& p = programs[r];
+        p.meta.arch_id = "hyv4flash";
+        p.kv_groups = hybrid_groups(false);
+        auto& g = p.kv_groups[G_FULL];
+        g.name = "kv_latent_sparse";
+        g.decl.dtype = RAD_I8;
+        g.decl.head_dim = 288;
+        g.decl.state_dim[0] = 656;
+        g.decl.n_head_kv = 1;
+        g.block_size = 4;
+        g.bytes_per_block = (int64_t)g.layers.size() * 2624;
+        g.replicated = true;
+        for (int pitch : {512, 514}) {
+            auto sub = stream_program(g, pitch);
+            auto& op = sub.ops.back();
+            op.base.set_i("head_dim", 288);
+            op.base.set_i("n_head_kv", 1);
+            op.base.set_i("rope_dim", 64);
+            op.base.set_i("mirror_rank", r);
+            op.base.set_s("kv_dtype", "i8");
+            op.bands.front().dom[RAD_DOMAIN_DEVICE].row = &row;
+            for (auto& o : sub.ops) p.ops.push_back(std::move(o));
+        }
+        ranks.push_back(&p);
+    }
+    std::vector<int> owners;
+    CHECK_OK(kvstream_replica_owners(ranks, G_FULL, true, &owners));
+    CHECK(owners == std::vector<int>(4, 0));
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, false, &owners), RAD_E_INVAL);
+    auto& p = programs[2];   // an even rank must also borrow
+    auto& g = p.kv_groups[G_FULL];
+    g.replicated = false;
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+    g.replicated = true;
+    g.decl.state_dim[0] = 580;
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+    g.decl.state_dim[0] = 656;
+    info.capabilities = 0;
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_UNSUPPORTED);
+    info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
+    p.ops.back().base.set_i("rope_dim", 32);
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+    p.ops.back().base.set_i("rope_dim", 64);
+    p.ops.back().base.set_i("mirror_rank", -1);
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+    p.ops.pop_back(); // missing DFly writer
+    CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+}
+
 TEST(a_streamed_plan_allocates_reports_and_frees_its_mirror) {
     /* The host mirror and the ring's maps, end to end: what stream_cost() promises is what
      * alloc_stream() takes, the mirror is zeroed (a block nothing wrote yet must read as zeros, not
@@ -12314,4 +12371,145 @@ TEST(parcel_slices_into_replicated_kv_heads_by_head_span) {
     const ParcelLayout end_to_end = paged(4, { 0, ph, 2 * ph, 3 * ph }, { ph, ph, ph, ph }, 4 * ph, 0x88);
     CHECK(!pre.can_slice_to(end_to_end, &why));
     CHECK(why.find("whole-layer bytes differ") != std::string::npos);
+}
+
+TEST(hy4_stream_prefix_roundtrip_after_reuse_on_all_four_ranks) {
+    if (!device_is_host()) SKIP("uses CPU-addressable private maps and index rows");
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+
+    constexpr int n = 12, sparse = 1, index = 2, rows = 24;
+    std::vector<int32_t> layers(n);
+    std::iota(layers.begin(), layers.end(), 0);
+    std::vector<KVGroupInfo> groups = {null_group(),
+        paged_group("kv_latent_sparse", RAD_KV_FULL, 1, 4, layers),
+        paged_group("kv_index_keys", RAD_KV_FULL, 1, 4, layers)};
+    groups[sparse].decl.dtype = RAD_I8;
+    groups[sparse].bytes_per_block = 2624 * n;
+    groups[index].bytes_per_block = 136 * n;
+    groups[index].dense_read = true;
+    groups[sparse].replicated = groups[index].replicated = true;
+    Fixture rank[4];
+    std::vector<const KVManager*> kvs;
+    for (auto& f : rank) {
+        f.cfg.max_seqs = 2;
+        f.cfg.max_ctx = 512;
+        f.cfg.checkpoint_slots = 0;
+        f.cfg.prefix_cache_mib = 2;
+        f.cfg.hy_stream_prefix = f.cfg.kv_streams = true;
+        REQUIRE_EQ(kvstream_prefix_host_off(f.cfg), 0);
+        CHECK_OK(f.kv.plan_groups(groups, f.cfg));
+        f.kv.cap_resident_tokens(sparse, 64);
+        if (&f != rank) f.kv.share_stream_host(sparse, rank[0].kv);
+        f.open_stream(5);
+        CHECK_OK(f.pc.configure(f.cfg, &f.kv, f.cfg.checkpoint_interval));
+        REQUIRE(f.pc.demotable());
+        REQUIRE(f.kv.stream_view(sparse));
+        kvs.push_back(&f.kv);
+    }
+    Fixture& f = rank[0];
+    const auto& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 2u);
+    TierExec::SlotLayout layout;
+    CHECK_OK(TierExec::slot_layout(kvs, cg, &layout));
+    REQUIRE_EQ(layout.slot_bytes, (2624 + 136) * n);
+    // A follower with its own mirror would silently replay the wrong request.
+    auto m = *rank[3].kv.stream_view(sparse);
+    auto skewed = m;
+    skewed.host += 1;
+    rank[3].kv.set_stream_map(sparse, skewed);
+    TierExec::SlotLayout refused;
+    CHECK_EQ(TierExec::slot_layout(kvs, cg, &refused), RAD_E_STATE);
+    rank[3].kv.set_stream_map(sparse, m);
+    IdleTiers tiers;
+    init_tiers(tiers, layout.slot_bytes * 48, layout.slot_bytes);
+    f.pc.set_tiers(&tiers);
+    TierExec exec[4];
+    RadStream st[4]{};
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE_EQ(rad_stream_create(&st[i], 0), RAD_OK);
+        REQUIRE_EQ(exec[i].configure(&reg, &rank[i].kv, &tiers, cg, 3, 64, 64, i == 0,
+                                    0, layout.own_off[i], nullptr), RAD_OK);
+        CHECK_EQ(exec[i].entry_bytes(), 136 * n); // only the index crosses PCIe
+    }
+    const auto tokens = tok_run(1500, 4 * (rows + 1));
+    int32_t skew = -1;
+    CHECK_OK(f.kv.reserve_block(index, &skew));
+    publish(f, 1, tokens, 4 * rows);
+    f.kv.free_sequence(1);
+    std::vector<std::vector<int32_t>> ids;
+    REQUIRE_EQ(f.pc.lookup(tokens, {}, &ids).n_attn_tokens, 4 * rows);
+    const auto old = ids;
+    auto visit = [&](bool write) {
+        for (auto& r : rank) {
+            const auto* p = r.kv.plan(index);
+            for (int l = 0; l < n; ++l) for (int j = 0; j < rows; ++j) {
+                auto* a = m.host + m.host_layer_stride * l + ids[0][j] * m.block_bytes;
+                auto* b = (uint8_t*)p->base + p->layer_stride() * l + ids[1][j] * 136;
+                const uint8_t seed = (uint8_t)(1 + (l * 43 + j * 7) % 211);
+                if (write) {
+                    std::memset(a, seed, 2624);
+                    std::memset(b, seed + 3, 136);
+                } else {
+                    CHECK(std::all_of(a, a + 2624, [=](uint8_t v){return v == seed;}));
+                    CHECK(std::all_of(b, b + 136, [=](uint8_t v){return v == seed + 3;}));
+                }
+            }
+        }
+    };
+    visit(true);
+    auto jobs = writeback_jobs(tiers, 64);
+    REQUIRE_EQ(jobs.size(), (size_t)rows);
+    for (int i = 0; i < 4; ++i) CHECK_OK(exec[i].issue_copy(jobs, st[i]));
+    for (auto& x : exec) CHECK_EQ(x.wait_copy(), 1);
+    exec[0].report_pass(jobs, std::vector<char>(rows, 1), 0);
+    REQUIRE_EQ(f.pc.drop_clean(), rows);
+    std::memset(m.host, 0xee, (size_t)m.host_bytes);
+    f.add_ensure(2, 32);
+    for (int i = 0; i < 4; ++i) {
+        auto& kv = rank[i].kv;
+        auto* p = kv.plan(index);
+        std::memset(p->base, 0xdd, (size_t)p->pool_bytes);
+        auto* s = kv.stream_view(sparse);
+        s->res[0] = 0;
+        s->slot_block[0] = 0;
+        s->slot_state[0] = 44;
+        s->ctl[6] = 1234;
+        kv.set_stream_gate(sparse, true);
+        kv.note_stream_past_ring(sparse, 1, true);
+        CHECK_OK(kv.invalidate_stream_for_restore(st[i]));
+        CHECK_OK(rad_stream_sync(st[i]));
+        CHECK(!kv.stream_gate(sparse));
+        CHECK(!kv.stream_identity(sparse));
+        CHECK(kv.stream_past_ring(sparse, 1));
+        CHECK_EQ(s->res[0], -1);
+        CHECK_EQ(s->slot_block[0], -1);
+        CHECK_EQ(s->slot_state[0], 0);
+        CHECK_EQ(s->ctl[6], 1234);
+    }
+    std::vector<TierJob> up;
+    for (const auto& k : f.pc.restorable_from(tokens, {})) {
+        TierJob j;
+        REQUIRE(exec[0].plan_promote(k, &j));
+        up.push_back(j);
+    }
+    REQUIRE_EQ(up.size(), (size_t)rows);
+    for (int i = 0; i < 4; ++i) {
+        std::vector<char> ok;
+        REQUIRE_EQ(exec[i].issue_restore(up, st[i], &ok), RAD_OK);
+        REQUIRE_EQ(std::count(ok.begin(), ok.end(), 1), rows);
+        CHECK_OK(rad_stream_sync(st[i]));
+    }
+    exec[0].report_pass(up, std::vector<char>(rows, 1), 0);
+    for (const auto& j : up) CHECK_OK(f.pc.rebind(j.key, j.blocks));
+    REQUIRE_EQ(f.pc.lookup(tokens, {}, &ids).n_attn_tokens, 4 * rows);
+    CHECK(old[0] != ids[0]);
+    CHECK(old[1] != ids[1]);
+    visit(false);
+    for (int i = 0; i < 4; ++i) {
+        exec[i].close();
+        rad_stream_destroy(st[i]);
+    }
+    f.pc.set_tiers(nullptr);
 }

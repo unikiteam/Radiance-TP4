@@ -2799,9 +2799,19 @@ int Engine::plan() {
                  * ceiling is max(ring, one layer of its context), not its whole cache
                  * (docs/KV-STREAMING.md §4.1). */
                 RAD_TRY(kvstream_cap_probe(probe, cfg_, r->program, ctx));
-                /* No prefix-cache entry holding a streamed group can be demoted (its mirror is its only
-                 * cold copy), so the host tier would be pinned and never used: turned off before
-                 * the tables and the checkpoint store are sized. */
+                /* Hy's shared mirror can be archived alongside its dense index. Budget the
+                 * idle slots separately. Other layouts keep the normal single-tier rule. */
+                const char* hy_idle = std::getenv("RADIANCE_HY4_STREAM_PREFIX");
+                cfg_.hy_stream_prefix = cfg_.kv_streams && cfg_.prefix_cache &&
+                    cfg_.prefix_cache_mib > 0 && meta_.arch_id &&
+                    std::strcmp(meta_.arch_id, "hyv4flash") == 0 &&
+                    hy_idle && std::strcmp(hy_idle, "1") == 0;
+                if (cfg_.hy_stream_prefix && (!cfg_.tp_wire_exact || ranks_.size() != 4 ||
+                        cfg_.handoff_pool_mib || !cfg_.prefix_cache_save.empty())) {
+                    RAD_ERR("Hy4.1 streamed prefix tier requires local exact TP4 without "
+                            "parcel handoff or prefix persistence");
+                    return RAD_E_INVAL;
+                }
                 if (const int64_t off = kvstream_prefix_host_off(cfg_)) {
                     RAD_INFO("a streamed KV group has no host cache: --prefix-cache-mib %lld is off, "
                              "since no entry holding the group could be demoted",

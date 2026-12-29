@@ -142,7 +142,8 @@ struct Attn {
     bool qfuse = false;
     ActQ qcodes{};
     rad_buf qa_out = 0;   /* q_a's output: w.qa (normed in place) or, behind the fused norm, qa_raw */
-    rad_op op_store_stream = 0, op_resolve = 0;   /* a streamed sparse group (--kv-resident) */
+    LatentStreamStore stream_store;
+    rad_op op_resolve = 0;   /* a streamed sparse group (--kv-resident) */
     rad_op op_row_front = 0;   /* the cache row's norm, rotary and store in one launch */
     /* The latent attention twice: decode-class rows (decode and verify,
      * [0, DT)) with `stable 1`, whose bytes do not depend on the step's other rows or streams, and
@@ -333,18 +334,7 @@ struct Attn {
         /* The streamed store: kv_store's operands plus the residency map and the layer's mirror
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
-        if (!sliding && rad_op_declared(b, "kv_store_streamed"))
-            op_store_stream = ki8
-                ? mk(b, "kv_store_streamed",
-                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
-                     {}, { w.row }, {})
-                : mk(b, "kv_store_streamed",
-                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                       RAD_STR("kv_dtype", "bf16") },
-                     {}, { w.row }, {});
+        if (!sliding) RAD_ARCH_TRY(stream_store.declare(b, nm, s, l, false, T, w.row));
         if (first_of_group && rad_kv_block_size(b, kv) != bs) {
             fprintf(stderr, "radiance: hyv4flash: layer %d's latent cache took a block of %lld "
                             "tokens; its ops are declared at %lld\n",
@@ -485,6 +475,7 @@ struct Attn {
             /* Issued after the layer's selection and before mla_attn_sel_sink reads `sel`;
              * `nsel` is qsa_select's entry count, the table's pitch the attention's `blocks`. */
             op_resolve = kv_resolve_declare(b, g, kv, sel, nsel, s.ix_group_topk);
+            if (s.shared_kv) HY4_NEED(op_resolve, "shared latent kv_resolve");
         }
 
         /* The non-absorbed prefill. */
@@ -628,15 +619,12 @@ struct Attn {
                     p.select = true;
             }
             const KVStreamLayer S = kv_stream_layer(c, kv, layer, kb);
-            if (!op_store_stream || !S.host || S.blocks <= 0) {
+            if (!stream_store.store || !S.host || S.blocks <= 0) {
                 rad_step_fail(c, "hyv4flash: the sparse latent cache streams but the build has no "
                                  "kv_store_streamed row to write its host mirror with");
                 return false;
             }
-            RAD_ISSUE_N(c, op_store_stream, T, bcol(w.row, 0, half, T),
-                        bcol(w.row, half, half, T), praw(kb->slot_mapping, RAD_I32, T),
-                        kv_cache(kv, layer), praw(S.res, RAD_I32, S.blocks),
-                        praw2(S.host, RAD_U8, S.blocks, S.bbytes));
+            stream_store.issue(c, S, w.row, half, T, praw(kb->slot_mapping, RAD_I32, T), kv, layer);
             if (staged)
                 RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, half, T), bcol(w.row, half, half, T),
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
@@ -797,6 +785,10 @@ struct Attn {
                             brows(w.ao, abs_rows));
         }
         if (p.nonabs && !selecting && p.T > p.DT) dense(c, batch, rows, p);
+        /* The shared stage is no longer read. Hand it off before the fused
+         * projection tail can return early, overlapping the next sparse
+         * layer's copy with this projection, its FFN and intervening layers. */
+        if (s.shared_kv && kb && kb->stream) kv_stage_next(c, kv, layer);
         /* the rows the fused expansion has not gated already */
         const int64_t g0 = op_expand_gate ? abs_rows : 0;
         if (g0 < T) {
@@ -811,7 +803,7 @@ struct Attn {
         RAD_ISSUE_N(c, op_post_norm, T, brows(w.o, T), RAD_W(post_gain), brows(ya, T));
         t_out.step(c, brows(ya, T), T);
         /* After every attention launch of this layer (core/kvstream/stage.h). */
-        if (kb && kb->stream) kv_stage_next(c, kv, layer);
+        if (!s.shared_kv && kb && kb->stream) kv_stage_next(c, kv, layer);
     }
     void tail_taps(RadCtx* c, int64_t T) const {
         t_o_proj.step(c, brows(w.o, T), T);

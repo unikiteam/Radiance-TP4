@@ -255,13 +255,22 @@ and cannot make room. Under `kv-host-tokens` the mirror is the budget's blocks a
 per-block bytes, whatever `max-num-seqs` is, so a server with many long-context slots pins what it
 can keep rather than what every slot could reach.
 
-The prefix cache's host tier (`prefix-cache-mib`) is turned off when a group streams, before
+By default the prefix cache's host tier (`prefix-cache-mib`) is turned off when a group streams, before
 anything is sized from it: an entry covers every cached group, and a streamed group's rows are
 addressed by the block ids its sequence used, so the entry cannot move to a host slot
 (`PrefixCache::demotable`). Prefix hits still work from VRAM; a conversation evicted from VRAM is
 prefilled again rather than restored. "Streams" is the engine's answer (`cfg.kv_streams`): the key
 set, the architecture's streamed ops declared and linked for the group at its cache dtype,
 and a ring under the context. In every other case the host tier is as configured.
+
+**Hy4.1 exception.** Exact TP4 with the shared INT8 latent mirror can opt into a separate
+in-memory prefix tier via `RADIANCE_HY4_STREAM_PREFIX=1`. Its idle slots hold one copy
+of each four-token page. The leader copies the latent rows on the CPU after the producer
+event completes. The index follows the normal device transfer path. On a cold restore
+every rank drains pending reads and invalidates its local residency maps before the
+leader repopulates the mirror at newly allocated ids. Device traffic counters survive
+the reset. This costs a cold ring refill for other decoders. See the
+[Hy4.1 trial profiles](../tools/tp4/hy41/README.md) for sizing and compatibility checks.
 
 ### 3.9 What it costs
 

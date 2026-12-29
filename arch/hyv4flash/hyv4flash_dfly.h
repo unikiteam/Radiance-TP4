@@ -385,9 +385,10 @@ struct Dfly {
                    down = 0;
         rad_buf tab = 0, len = 0, cnt = 0;
         Proj p_qa, p_qb, p_kva, p_gate, p_out, p_gu, p_down;
+        LatentStreamStore stream_store;
         rad_op op_tab = 0, op_attn_norm = 0, op_qa_norm = 0, op_qn = 0,
                op_qr = 0, op_q_rope = 0, op_kv_norm = 0, op_k_rope = 0, op_store = 0,
-               op_store_stream = 0, op_resolve = 0, op_absorb = 0, op_attn = 0,
+               op_resolve = 0, op_absorb = 0, op_attn = 0,
                op_expand = 0, op_expand_gate = 0, op_gmul = 0, op_post = 0, op_add1 = 0,
                op_ffn_norm = 0, op_silu = 0, op_add2 = 0;
         /* the trunk's fused producers, each byte-identical to the chain of separate
@@ -937,18 +938,7 @@ struct Dfly {
                                RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") },
                              { d.kv_norm }, { row }, { row });
             }
-            if (rad_op_declared(b, "kv_store_streamed"))
-                d.op_store_stream = s.kv_i8
-                    ? mk(b, "kv_store_streamed",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
-                           RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                           RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
-                         {}, { row }, {})
-                    : mk(b, "kv_store_streamed",
-                         { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
-                           RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                           RAD_STR("kv_dtype", "bf16") },
-                         {}, { row }, {});
+            RAD_ARCH_TRY(d.stream_store.declare(b, nm, s, li, true, Md, row));
             RAD_ARCH_TRY(linear(d.p_gate, ln + ".attn_gate", gi, Md, H * VD, E, d.gate, xn, gt, RAD_SHARD_ROW, {}));
             RAD_ARCH_TRY(d.t_gate.declare(b, nm, Md, "dfly.attn_gate_logits", li, RAD_BF16, H * VD, gt));
             auto proj = [&](const char* mode, rad_buf in_, rad_buf out_) {
@@ -966,6 +956,7 @@ struct Dfly {
                      { d.kv_b }, { q_nope }, { q_lat })
                 : proj("absorb", q_nope, q_lat);
             d.op_resolve = kv_resolve_declare(b, g, kvg, d.tab, d.cnt, W);
+            if (s.shared_kv) HY4_NEED(d.op_resolve, "shared DFly kv_resolve");
             {
                 std::vector<RadParam> attn_ps = {
                     RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
@@ -1527,15 +1518,12 @@ struct Dfly {
                 } else {
                     const bool staged = kv_stage_wait(c, kvg, kb, d.kvl);
                     const KVStreamLayer S = kv_stream_layer(c, kvg, d.kvl, kb);
-                    if (!d.op_store_stream || !S.host || S.blocks <= 0) {
+                    if (!d.stream_store.store || !S.host || S.blocks <= 0) {
                         rad_step_fail(c, "hyv4flash: the sparse latent cache streams but the build has "
                                          "no kv_store_streamed row for the DFly2 draft rows");
                         return;
                     }
-                    RAD_ISSUE_N(c, d.op_store_stream, M, bcol(row, 0, half, M),
-                                bcol(row, half, half, M), slots, kv_cache(kvg, d.kvl),
-                                praw(S.res, RAD_I32, S.blocks),
-                                praw2(S.host, RAD_U8, S.blocks, S.bbytes));
+                    d.stream_store.issue(c, S, row, half, M, slots, kvg, d.kvl);
                     if (staged)
                         RAD_ISSUE_N(c, d.op_store, M, bcol(row, 0, half, M), bcol(row, half, half, M),
                                     slots, kv_cache(kvg, d.kvl));

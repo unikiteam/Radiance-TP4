@@ -33,8 +33,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     for (int32_t g : groups) {
         const KVGroupPlan* p = kv->plan(g);
         if (!p || !p->paged()) continue;
-        /* A streamed group's host mirror is its tier (docs/KV-STREAMING.md §4.1). */
-        if (p->streamed()) continue;
+        if (p->streamed() && !p->archive_mirror) continue;
         GroupInfo gi;
         gi.g = g;
         gi.n_layers = p->n_layers;
@@ -43,6 +42,20 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         gi.n_blocks = p->pool_blocks();
         gi.base = p->base;
         gi.replicated = p->replicated;
+        if (p->streamed()) {
+            const auto* m = kv->stream_view(g);
+            if (!gi.replicated || mirror_bytes_ || !m || !m->host ||
+                m->block_bytes != gi.frag || m->host_layer_stride != gi.frag * p->n_blocks ||
+                m->host_bytes != m->host_layer_stride * gi.n_layers) return RAD_E_STATE;
+            gi.mirror = true;
+            gi.base = m->host;
+            gi.n_blocks = p->n_blocks;
+            gi.layer_stride = m->host_layer_stride;
+            mirror_index_ = gi_.size();
+            mirror_bytes_ = p->bytes_per_block;
+            gi_.push_back(gi);
+            continue;
+        }
         if (p->zero) {
             gi.zero = true;
             gi_.push_back(gi);
@@ -79,11 +92,13 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
      * order, so the two windows of the slot are each one contiguous run of the entry. */
     int64_t off = 0;
     for (GroupInfo& gi : gi_)
-        if (gi.replicated && !gi.zero) { gi.off = off; off += gi.n_layers * gi.frag; }
+        if (gi.replicated && !gi.zero && !gi.mirror) { gi.off = off; off += gi.n_layers * gi.frag; }
     rep_bytes_ = off;
     for (GroupInfo& gi : gi_)
         if (!gi.replicated && !gi.zero) { gi.off = off; off += gi.n_layers * gi.frag; }
     own_bytes_ = off - rep_bytes_;
+    if (mirror_bytes_ && (own_bytes_ || !rep_bytes_ ||
+                          rep_bytes_ + mirror_bytes_ != slot_bytes_)) return RAD_E_STATE;
     /* Only a follower with an explicit zero declaration for every block can
      * take part without a local shard. The leader still owns the logical ids.
      * Do not treat omitted, streamed or invalid groups as zero declarations. */
@@ -131,6 +146,8 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                   rep_bytes_ > 0 ? " of it replicated on every rank and held once a slot)" : "",
                   max_batch_);
     report_ = buf;
+    if (mirror_bytes_)
+        report_ += fmt(", plus %s in shared host mirror rows copied on CPU", humanb(mirror_bytes_).c_str());
     enabled_ = true;
     return RAD_OK;
 }
@@ -146,7 +163,18 @@ int TierExec::slot_layout(const std::vector<const KVManager*>& ranks,
         const KVGroupPlan* p0 = ranks[0]->plan(g);
         if (!p0 || !p0->paged()) continue;
         /* Skipped as in configure(), so the slot layout and the gather offsets agree. */
-        if (p0->streamed()) continue;
+        if (p0->streamed()) {
+            if (!p0->archive_mirror) continue;
+            const auto* m = ranks.front()->stream_view(g);
+            if (!m || !m->host || ranks.size() != 4 || !p0->replicated) return RAD_E_STATE;
+            for (const KVManager* kv : ranks) {
+                const auto* p = kv->plan(g);
+                const auto* peer = kv->stream_view(g);
+                if (!p || !p->streamed() || !p->archive_mirror || !peer || peer->host != m->host ||
+                    peer->host_layer_stride != m->host_layer_stride || peer->block_bytes != m->block_bytes ||
+                    peer->host_bytes != m->host_bytes) return RAD_E_STATE;
+            }
+        }
         bool replicated = false;
         for (size_t i = 0; i < ranks.size(); ++i) {
             const KVGroupPlan* p = ranks[i]->plan(g);
@@ -227,6 +255,8 @@ void TierExec::close() {
     verify_pending_.clear();
     entry_bytes_ = 0;
     rep_bytes_ = own_bytes_ = 0;
+    mirror_bytes_ = 0;
+    mirror_pending_.clear();
     verify_ = verify_rep_ = false;
     out_sum_.clear();
     rep_sum_.clear();
@@ -373,7 +403,7 @@ static uint64_t tier_fnv(const void* p, int64_t n) {
 
 /* One sum over the entry as the slot holds it: the replicated window, then this rank's own. */
 uint64_t TierExec::entry_sum(const char* slot) const {
-    const uint64_t h = tier_fnv(slot, rep_bytes_);
+    const uint64_t h = tier_fnv(slot, rep_bytes_ + mirror_bytes_);
     return tier_fnv_from(h, slot + slot_off_, own_bytes_);
 }
 
@@ -433,6 +463,9 @@ void TierExec::warn_once(const char* what, int st) {
 
 bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* what) {
     if (!kv_) return false;
+    if (mirror_bytes_ && (blocks.size() != gi_.size() ||
+                          std::any_of(blocks.begin(), blocks.end(), [](int32_t b) { return b < 0; })))
+        return false;
     for (size_t k = 0; k < gi_.size(); ++k) {
         if (k >= blocks.size()) continue;          /* an absent group is the gather's -1 row */
         const int32_t b = blocks[k];
@@ -562,9 +595,25 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
 
 /* ------------------------------------------------------------------ copy on idle */
 
+/* Transpose one layer-major block to/from the idle slot. The idle slot owns
+ * the bytes, never the active id, which may be reused right after demotion. */
+bool TierExec::move_mirror(MirrorRow row, bool out) {
+    const auto& g = gi_[mirror_index_];
+    if (row.block < 0 || row.block >= g.n_blocks || row.slot < 0) return false;
+    auto* entry = static_cast<uint8_t*>(tiers_->arena().at(row.slot));
+    if (!entry) return false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        auto* active = static_cast<uint8_t*>(g.base) + l * g.layer_stride + row.block * g.frag;
+        auto* idle = entry + rep_bytes_ + l * g.frag;
+        std::memcpy(out ? idle : active, out ? active : idle, (size_t)g.frag);
+    }
+    return true;
+}
+
 int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
                          const P2PPush* p2p_out, RadEvent compute_ev) {
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    if (mirror_bytes_ && (into || p2p_out || compute_ev || copy_out_)) return RAD_E_UNSUPPORTED;
     // A normal prefix writeback has nothing to gather here. Parcel and
     // peer transfers require a real payload and keep their own checks.
     if (entry_bytes_ == 0) return (p2p_out || into) ? RAD_E_UNSUPPORTED : RAD_OK;
@@ -632,6 +681,13 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
     }
 
     TIER_TRY(rad_event_record(ev_copy_, stream_), "marking the copy");
+    /* Keep ids, not pointers into order_ (also used by restore). The tier
+     * holds the source blocks until the copy reports completion. */
+    if (leader_ && mirror_bytes_) {
+        mirror_pending_.clear();
+        for (const TierJob* j : order_)
+            mirror_pending_.push_back({j->blocks[mirror_index_], j->host_slot});
+    }
     copy_out_ = true;
     ++st_.passes;
     st_.jobs += (int64_t)jobs.size();
@@ -653,6 +709,16 @@ int TierExec::copy_state() {
     const int q = rad_event_query(ev_copy_);
     if (q == 0) return 0;
     copy_out_ = false;
+    /* The event follows the step which produced these blocks. Never read a
+     * mapped host row on the CPU before the writer's device work is visible. */
+    if (q > 0) for (MirrorRow row : mirror_pending_) {
+        if (!move_mirror(row, true)) {
+            mirror_pending_.clear();
+            verify_pending_.clear();
+            return RAD_E_STATE;
+        }
+    }
+    mirror_pending_.clear();
     if (q > 0 && verify_) {
         for (const VerifyNote& v : verify_pending_) {
             if (v.host_slot < 0) continue;
@@ -735,6 +801,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                             const P2PParcelArena* p2p_in, int p2p_rank) {
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    if (mirror_bytes_ && (p2p_in || from || slice || reserved)) return RAD_E_UNSUPPORTED;
     if (entry_bytes_ == 0) {
         if (p2p_in || from || slice) return RAD_E_UNSUPPORTED;
         // Mirror the contiguous chain reserved by the leader, including
@@ -806,6 +873,16 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
      * whatever was enqueued, success or not, because a failed job's blocks return to the pool and
      * must not be reused before the queued transfers into them. */
     for (size_t i = 0; i < m; ++i) jobs[i].started = true;
+    /* Engine has drained every shared reader and invalidated each private
+     * resident map before rank 0 reassigns these ids. Readers resume only
+     * after this synchronous CPU copy and their own index scatter. */
+    if (mirror_bytes_ && leader_) {
+        for (size_t i = 0; i < m; ++i)
+            if (!move_mirror({jobs[i].blocks[mirror_index_], jobs[i].host_slot}, false))
+                return RAD_E_STATE;
+    }
+    /* Each device has its own host-write epoch. The leader runs first. */
+    if (mirror_bytes_) rad_dev_host_wrote();
     const int ri = ring_next_;
     ring_next_ = (ring_next_ + 1) % kRing;
     int32_t* h = idx_host_ + ng * copy_idx_ + (int64_t)ri * (int64_t)ng * chain_idx_;
@@ -860,7 +937,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                                 nullptr, p2p_in, p2p_rank)) != RAD_OK)
                 break;
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
-                for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
+                for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK &&
+                         !gi_[gidx].zero && !gi_[gidx].mirror; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,
                                   d + (int64_t)gidx * c + b, cc);
         }

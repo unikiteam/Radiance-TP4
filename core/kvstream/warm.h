@@ -1,4 +1,4 @@
-/* Selective invalidation of the FP8 NemoChonk ring. See stage.cpp. */
+/* Selective invalidation of the NemoChonk and Hy4.1 sparse rings. See stage.cpp. */
 #pragma once
 #include <cstdint>
 
@@ -10,6 +10,7 @@ struct WarmKV {
     int32_t *res, *reverse, *state;
     const int32_t* ids;
     uint32_t blocks, slots, layers, tokens;
+    uint32_t block_shift = 0;  // flat token slot -> block id, 0 for Nemo, 2 for Hy4.1
 };
 
 #if defined(__HIPCC__)
@@ -18,7 +19,15 @@ struct WarmKV {
 #define RAD_WARM_INLINE inline
 #endif
 
-/* Several rows may name the same token. Exactly one worker clears the opposite
+/* A partially written block is an invalid cache entry just like a full one.
+ * The mirror keeps the untouched rows. The next miss reloads the whole block.
+ * Reject padding before shifting so it can never turn into a plausible id. */
+RAD_WARM_INLINE uint32_t warm_block(const WarmKV& a, uint32_t i) {
+    const int32_t slot = a.ids[i];
+    return slot < 0 ? UINT32_MAX : (uint32_t)slot >> a.block_shift;
+}
+
+/* Several rows may name the same block. Exactly one worker clears the opposite
  * direction and CLOCK state. Copy, Store and Owner run in order, never racing
  * one direction of the map against a change to the other. */
 RAD_WARM_INLINE int32_t warm_take(int32_t* p) {
@@ -35,8 +44,8 @@ RAD_WARM_INLINE void warm_drop(const WarmKV& a, WarmOp op, uint32_t i) {
     uint32_t flat;
     if (op == WarmOp::Owner) {
         const uint32_t layer = i / a.tokens;
-        const uint32_t id = (uint32_t)a.ids[i % a.tokens];
-        if (id >= a.blocks) return;     // includes the padding sentinel -1
+        const uint32_t id = warm_block(a, i % a.tokens);
+        if (id >= a.blocks) return;
         const uint32_t slot = (uint32_t)warm_take(a.res + (uint64_t)layer * a.blocks + id);
         if (slot >= a.slots) return;
         flat = layer * a.slots + slot;
@@ -44,7 +53,7 @@ RAD_WARM_INLINE void warm_drop(const WarmKV& a, WarmOp op, uint32_t i) {
     } else {
         /* Stage is one row at base + 0. Physical id i therefore overwrites
          * layer i / slots, slot i % slots, not slot i in every layer. */
-        flat = op == WarmOp::Copy ? i : (uint32_t)a.ids[i];
+        flat = op == WarmOp::Copy ? i : warm_block(a, i);
         if (flat >= a.blocks || flat >= a.layers * a.slots) return;
         const uint32_t id = (uint32_t)warm_take(a.reverse + flat);
         if (id >= a.blocks) return;

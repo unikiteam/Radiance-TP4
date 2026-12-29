@@ -48,6 +48,20 @@ Server::Server(const Deps& d, const ServerOptions& o)
         if (shared) {
             const auto inst = deps_.tok->find("[INST]");
             if (inst >= 0) user_markers_.push_back({inst});
+            /* Hy4.1 appends effort to the leading system message, after
+             * tools. Save the common prefix before it so high and no_think
+             * reuse the same head. Fall back to the full user role for
+             * templates without that field. These are split hints only. */
+            const auto hy = deps_.tok->find("<｜hy_start:opensource｜>");
+            const auto mid = deps_.tok->find("<｜hy_middle:opensource｜>");
+            if (hy >= 0 && mid >= 0) {
+                const auto effort = deps_.tok->find("<｜reasoning_mode:opensource｜>");
+                if (effort >= 0) user_markers_.push_back({effort});
+                auto user = deps_.tok->encode("<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>",
+                                              false, true);
+                if (user.size() > 2 && user.front() == hy && user.back() == mid)
+                    user_markers_.push_back(std::move(user));
+            }
             /* Match the whole ChatML role. im_start alone would select the
              * system message. Require a real control ID at the beginning. */
             const auto im = deps_.tok->find("<|im_start|>");

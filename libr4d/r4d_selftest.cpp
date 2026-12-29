@@ -31260,15 +31260,18 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
     if (!oracle) { ok(what, false, "reference operation unavailable"); return; }
 
     struct State {
-        int64_t M, blocks, slots, bs, kvh, hd, row;
+        int64_t M, blocks, slots, bs, kvh, hd, row, rope, row_elems;
         std::vector<uint16_t> k, v;
         std::vector<int32_t>  sm, res;
         std::vector<uint8_t>  host, ring;
     };
     auto seed = [eb, kdt](State& c, int64_t M, int64_t blocks, int64_t slots, int64_t bs, int64_t kvh,
-                   int64_t hd, std::vector<int32_t> sm, std::vector<int32_t> res) {
+                   int64_t hd, std::vector<int32_t> sm, std::vector<int32_t> res, int64_t rope = 0) {
         c.M = M; c.blocks = blocks; c.slots = slots; c.bs = bs; c.kvh = kvh; c.hd = hd;
-        c.row = kvh * bs * rad_kv_row_elems(kdt, hd) * eb;
+        c.rope = rope;
+        const int64_t latent = 2 * hd - rope;
+        c.row_elems = rope ? latent + 4 * (latent / 128) + 2 * rope : rad_kv_row_elems(kdt, hd);
+        c.row = kvh * bs * c.row_elems * eb;
         c.sm = std::move(sm);
         c.res = std::move(res);
         c.k.resize((size_t)(M * kvh * hd));
@@ -31312,7 +31315,7 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
         }
         const std::vector<std::vector<int64_t>> shapes = {
             { c.M, c.kvh, c.hd }, { c.M, c.kvh, c.hd }, { c.M },
-            { c.slots, c.kvh, c.bs, rad_kv_row_elems(kdt, c.hd) }, { c.blocks }, { c.blocks, c.row } };
+            { c.slots, c.kvh, c.bs, c.row_elems }, { c.blocks }, { c.blocks, c.row } };
         const uint32_t dts[6] = { RAD_BF16, RAD_BF16, RAD_I32, kdt, RAD_I32, RAD_U8 };
         const void* hp[6] = { c.k.data(), c.v.data(), c.sm.data(), c.ring.data(), c.res.data(),
                               c.host.data() };
@@ -31325,14 +31328,16 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
         }
         std::vector<RadParam> ps = { PI("M", c.M), PI("head_dim", c.hd), PI("n_head_kv", c.kvh),
             PI("block_size", c.bs), { "kv_dtype", RAD_P_STR, 0, 0, kvd, 0 } };
+        if (c.rope) ps.push_back(PI("rope_dim", c.rope));
         RadArgs ah{}, ad{};
-        ah.t = th.data(); ah.n_t = 6; ah.p = ps.data(); ah.n_p = 5; ah.world_size = 1;
-        ad.t = td.data(); ad.n_t = 6; ad.p = ps.data(); ad.n_p = 5; ad.world_size = 1;
+        ah.t = th.data(); ah.n_t = 6; ah.p = ps.data(); ah.n_p = (int)ps.size(); ah.world_size = 1;
+        ad.t = td.data(); ad.n_t = 6; ad.p = ps.data(); ad.n_p = (int)ps.size(); ad.world_size = 1;
         const int rr = oracle->launch(&ah, nullptr);
         // libref has already produced a private ring and full mirror. Borrowers
         // must leave every sentinel byte of the mapped mirror alone.
         if (mirror_rank >= 0) {
-            if (mirror_rank & 1) std::fill(c.host.begin(), c.host.end(), 0xa5);
+            if (c.rope ? mirror_rank != 0 : (mirror_rank & 1) != 0)
+                std::fill(c.host.begin(), c.host.end(), 0xa5);
             ps.push_back(PI("mirror_rank", mirror_rank));
             ad.p = ps.data(); ad.n_p = (int)ps.size();
             ad.rank = caller >= 0 ? caller : mirror_rank;
@@ -31399,6 +31404,17 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
             run(fmt("kv_store_streamed_i8 shared mirror rank %d", rank).c_str(),
                 c, RAD_OK, true, rank);
         }
+        // Hy4.1 has one owner even on rank 2. Compare all 656 bytes per
+        // latent row, including the rotary suffix, for cold and resident pages.
+        for (int rank = -1; rank < 4; ++rank) {
+            State c; seed(c, 4, 3, 2, 4, 1, 288, { 1, 5, 6, -1 }, { -1, 0, -1 }, 64);
+            std::fill(c.host.begin(), c.host.end(), 0xa5);
+            run(fmt("kv_store_streamed_i8 Hy4 latent mirror rank %d", rank).c_str(),
+                c, RAD_OK, true, rank);
+        }
+        State bad;
+        seed(bad, 1, 2, 1, 4, 1, 160, { 0 }, { 0, -1 }, 64);
+        run("kv_store_streamed_i8 refuses shared short latent", bad, RAD_E_SHAPE, true, 0);
         State c; seed(c, 1, 2, 1, 4, 1, 256, { 0 }, { 0, -1 });
         run("kv_store_streamed_i8 rejects misbound rank", c, RAD_E_INVAL, true, 1, 0);
         run("kv_store_streamed_i8 rejects TP2", c, RAD_E_INVAL, true, 1, 1, 2);
@@ -42301,6 +42317,9 @@ static void device_phase(const Plugin& pl) {
         i8a8_gated_case(pl, 64, 256, 256, true);
         i8a8_gated_case(pl, 12, 1024, 512, false);
         i8a8_gated_case(pl, 5, 2048, 2048, false);
+        // Hy4.1 shared expert at TP4. Check exact codes and scales on both
+        // sides of the KW=8 -> KW=4 switch, including the 64-row limit.
+        for (int rows : {6, 32, 33, 64}) i8a8_gated_case(pl, rows, 384, 3072, false);
         iq8r_numeric(pl);
         i8a8_multi_iq8r_case(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);

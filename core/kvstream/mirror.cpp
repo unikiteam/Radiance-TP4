@@ -168,14 +168,14 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
     return RAD_OK;
 }
 
-int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
+int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s, bool restore) {
     if (!s) {
         RAD_ERR("kv streaming: the maps must be filled on a stream, and none was given");
         return RAD_E_INVAL;
     }
     for (auto& x : cov_gate_)  x.store(0, std::memory_order_release);
-    for (auto& x : cov_ident_) x.store(1, std::memory_order_release);
-    for (auto& x : cov_pr_)    x.store(0, std::memory_order_release);
+    for (auto& x : cov_ident_) x.store(restore ? 0 : 1, std::memory_order_release);
+    if (!restore) for (auto& x : cov_pr_) x.store(0, std::memory_order_release);
     for (const auto& p : plans) {
         const Map* m = map(p.index);
         if (!m || !m->host || !m->res) continue;
@@ -187,7 +187,9 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
         rc = rad_memset_async(m->res, 0xff, lay.res_bytes, s);
         if (rc == RAD_OK) rc = rad_memset_async(m->slot_block, 0xff, lay.slot_block_bytes, s);
         if (rc == RAD_OK) rc = rad_memset_async(m->slot_state, 0, lay.slot_state_bytes, s);
-        if (rc == RAD_OK) rc = rad_memset_async(m->ctl, 0, lay.ctl_bytes, s);
+        /* An idle-tier restore invalidates reused block ids but must preserve
+         * the overflow latch, prior-step parity and cumulative traffic counters. */
+        if (rc == RAD_OK && !restore) rc = rad_memset_async(m->ctl, 0, lay.ctl_bytes, s);
         if (rc != RAD_OK) {
             RAD_ERR("KV group '%s': the residency map could not be initialised: %s",
                     p.name.c_str(), rad_dev_last_error());

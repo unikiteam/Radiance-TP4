@@ -109,6 +109,12 @@ int Engine::configure_kv() {
         for (auto& r : ranks_) programs.push_back(&r->program);
         std::vector<int> owners;
         RAD_TRY(kvstream_replica_owners(programs, stream.group, cfg_.tp_wire_exact != 0, &owners));
+        if (cfg_.hy_stream_prefix && (stream.group_name != "kv_latent_sparse" ||
+                                     owners != std::vector<int>({0, 0, 0, 0}))) {
+            RAD_ERR("Hy4.1 streamed prefix tier requires RADIANCE_HY4_SHARED_KV=1 "
+                    "and a validated TP4 shared INT8 mirror");
+            return RAD_E_INVAL;
+        }
         // Owners precede borrowers in the allocation loop. Count the host bytes
         // once both at the initial pinning gate and when sizing checkpoints.
         for (size_t i = 0; i < owners.size(); ++i) {
