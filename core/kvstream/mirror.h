@@ -101,7 +101,7 @@ public:
 
     /* Fill the maps as a resolve expects them: `res` and `slot_block` -1, `slot_state` and `ctl`
      * zero. Call after carve(), then sync `s` before the first pass. */
-    int  init(const std::vector<KVGroupPlan>& plans, RadStream s);
+    int  init(const std::vector<KVGroupPlan>& plans, RadStream s, bool restore = false);
 
     /* Free the mirrors; the maps go with the KV pool. Safe twice and after a failed bring-up. */
     void release(MemAllocator& host_alloc);

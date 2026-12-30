@@ -15,12 +15,22 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include "r4d_common.h"
 #include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes
 
 namespace r4d_ihc {
 
 enum { kThreads = 512, kWaves = kThreads / 32 };
+
+// Choose a distinct HC4 kernel at launch. No device branch or new graph argument.
+inline bool gate_wave_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("RADIANCE_HY4_GATE_WAVE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -107,15 +117,32 @@ __device__ __forceinline__ void finish_sums(const float (&acc)[(POST ? 2 * HC : 
 }
 
 // The waves' sums of the row (through `pread(wave, k)`) into r, the gates (into `gate`) and the
-// write weights (into `post_row` when POST); one thread forms them. Every thread calls; a barrier
-// on entry to the reads and one behind the gates, so `gate` is readable on return.
-template <int HC, bool POST, class P>
+// write weights (into `post_row` when POST). Every thread calls after the wave sums are visible.
+// The final barrier publishes all gates to the block.
+template <int HC, bool POST, bool WAVE = false, class P>
 __device__ __forceinline__ void finish_gates(float* gate, const float* __restrict__ scale,
                                              const float* __restrict__ base,
                                              float* __restrict__ post_row, uint32_t width, float eps,
                                              float heps, float pmag, P pread) {
     constexpr int R = POST ? 2 * HC : HC;
-    if (threadIdx.x == 0) {
+    if constexpr (WAVE) {
+        static_assert(HC == 4, "wave gates are for HC4");
+        // Each lane owns a column, preserving the scalar fold order from +0.0f. All
+        // lanes in wave zero take the broadcast, including the sum-of-squares lane R.
+        const int lane = (int)threadIdx.x;
+        if (lane < 32) {
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWaves; ++w) v += pread(w, lane < R ? lane : R);
+            const float ss = __shfl(v, R, 32);
+            const float inv = 1.0f / sqrtf(ss / (float)width + eps);
+            if (lane < HC) gate[lane] = sigmoid(v * inv * scale[0] + base[lane]) + heps;
+            if constexpr (POST) {
+                if (lane >= HC && lane < R)
+                    post_row[lane - HC] = pmag * sigmoid(v * inv * scale[1] + base[lane]) + heps;
+            }
+        }
+    } else if (threadIdx.x == 0) {
         float s[R + 1];
 #pragma unroll
         for (int k = 0; k <= R; ++k) {
@@ -136,15 +163,15 @@ __device__ __forceinline__ void finish_gates(float* gate, const float* __restric
 }
 
 // The row on one block: the lanes, then the waves through the block's LDS `part`.
-template <int HC, bool POST>
+template <int HC, bool POST, bool WAVE = false>
 __device__ __forceinline__ void finish(float (&acc)[(POST ? 2 * HC : HC) + 1],
                                        float (*part)[(POST ? 2 * HC : HC) + 1], float* gate,
                                        const float* __restrict__ scale, const float* __restrict__ base,
                                        float* __restrict__ post_row, uint32_t width, float eps,
                                        float heps, float pmag) {
     finish_sums<HC, POST>(acc, [&](uint32_t w, int k, float v) { part[w][k] = v; }, 0, kWaves);
-    finish_gates<HC, POST>(gate, scale, base, post_row, width, eps, heps, pmag,
-                           [&](int w, int k) { return part[w][k]; });
+    finish_gates<HC, POST, WAVE>(gate, scale, base, post_row, width, eps, heps, pmag,
+                                 [&](int w, int k) { return part[w][k]; });
 }
 
 // x[i] = bf16(sum_j gate[j] * f32(h[j][i])), j ascending, for the 8-column groups q = t, t + 512,
@@ -311,7 +338,7 @@ __device__ __forceinline__ void junction_tail(JuncLds<HC, POST>& L, uint16_t* yb
     }
 }
 
-template <int HC, bool POST, bool TAIL>
+template <int HC, bool POST, bool TAIL, bool WAVE = false>
 __device__ __forceinline__ void junction_row(JuncLds<HC, POST>& L, uint16_t* ybuf, const JuncRow& r) {
     constexpr int R = POST ? 2 * HC : HC;
     float acc[R + 1];
@@ -319,8 +346,8 @@ __device__ __forceinline__ void junction_row(JuncLds<HC, POST>& L, uint16_t* ybu
     if constexpr (TAIL) {
         // 3. gates and post (finish's barriers also publish h to the block), the collapse into
         //    ybuf, its norm.
-        finish<HC, POST>(acc, L.part, L.gate, r.scale, r.base, r.post_row, (uint32_t)HC * r.n,
-                         r.ieps, r.heps, r.pmag);
+        finish<HC, POST, WAVE>(acc, L.part, L.gate, r.scale, r.base, r.post_row,
+                               (uint32_t)HC * r.n, r.ieps, r.heps, r.pmag);
         junction_tail<HC, POST>(L, ybuf, r);
     }
 }

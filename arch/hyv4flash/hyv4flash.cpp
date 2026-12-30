@@ -973,6 +973,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     s.calib_lo = ctx->calib_layer_lo;
     s.calib_hi = ctx->calib_layer_hi;
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    const char* share = std::getenv("RADIANCE_HY4_SHARED_KV");
+    s.shared_kv = share && std::strcmp(share, "1") == 0;
+    /* The core checks exact TP transfers and every resolved writer before
+     * allowing a rank to borrow the owner's mapping. */
+    if (s.shared_kv && (s.world != 4 || g.attn_world != 4 || g.attn_rank != g.rank ||
+                        !g.kv_resident || !s.kv_i8 || s.kv_lora != 512 ||
+                        s.sparse.qk_rope != 64 || s.ix_pool != 4))
+        return refuse("RADIANCE_HY4_SHARED_KV requires TP4, streamed i8 KV, "
+                      "512 latent + 64 rotary dimensions and four-token pages");
     m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
     /* The producers write bf16 planes only: a bf16 trunk linear reads them, an int8 one quantises
      * its input itself into the rank's code pair (Lin), declared at the first one. */

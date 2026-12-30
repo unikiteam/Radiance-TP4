@@ -175,13 +175,96 @@ __global__ __launch_bounds__(kThreads) void kv_free_tiles(
     if (tid == kThreads - 1) counts[tile] = end;
 }
 
+/* Covered Hy4 prefill can select millions of entries without a single miss.
+ * The first grid only reads model state and leaves one lookup count per tile
+ * in miss_block, negative on any miss. Every CTA of the second grid sees the
+ * same completed verdicts, so either every tile commits or none does. The
+ * original kernel then sums the counters or runs the unchanged miss path.
+ * Stream ordering separates the three launches, including on recorded passes. */
+constexpr int kHitThreads = 256;
+
+__device__ __forceinline__ bool kv_all_hits(const int32_t* proof, int tiles, int* failed) {
+    const int tid = (int)threadIdx.x;
+    if (!tid) *failed = 0;
+    __syncthreads();
+    if (tid < tiles && proof[tid] < 0) atomicExch(failed, 1);
+    __syncthreads();
+    return !*failed;
+}
+
+template <bool Apply>
+__global__ __launch_bounds__(kHitThreads) void kv_hit_tiles(
+    int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
+    const int32_t* __restrict__ res, int32_t* __restrict__ state,
+    const int32_t* __restrict__ ctl, int32_t* __restrict__ proof, int32_t* __restrict__ hits,
+    int M, int blocks, int slots, int pitch, int ld) {
+    const int tid = (int)threadIdx.x, tile = (int)blockIdx.x, tiles = (int)gridDim.x;
+    __shared__ int failed, total;
+    if constexpr (Apply) {
+        if (!kv_all_hits(proof, tiles, &failed)) return;
+    }
+    if (!tid) total = 0;
+    __syncthreads();
+    const int epoch = (int32_t)((uint32_t)ctl[0] + 1u);
+    int lookups = 0, used = 0;
+    bool miss = false;
+    for (int q = tile; q < M; q += tiles) {
+        const int n = nsel[q];
+        if ((unsigned)n > (unsigned)pitch) { miss = true; continue; }
+        lookups += n;
+        for (int i = tid; i < n; i += kHitThreads) {
+            const size_t e = (size_t)q * pitch + i;
+            const int b = sel[e];
+            if constexpr (!Apply) {
+                if ((unsigned)b >= (unsigned)blocks || (unsigned)res[b] >= (unsigned)slots)
+                    miss = true;
+            } else {
+                /* The resolver owns this selection and layer's map through all
+                 * three launches. Only the first exchange across all CTAs wins. */
+                const int s = res[b];
+                int32_t* const st = state + (size_t)s * ld;
+                if (atomicExch(st, epoch) != epoch) {
+                    st[1] = kv_heat_up(st[1]);
+                    ++used;
+                }
+                sel[e] = s;
+            }
+        }
+    }
+    if constexpr (Apply) {
+        const int lane = tid & 31;
+        const int sum = (int)gen_wave_prefix_u32((uint32_t)used, lane);
+        if (lane == 31) atomicAdd(&total, sum);
+        __syncthreads();
+        if (!tid) hits[tile] = total;
+    } else {
+        if (miss) atomicExch(&total, 1);
+        __syncthreads();
+        if (!tid) proof[tile] = total ? -1 : lookups;
+    }
+}
+
+__device__ __forceinline__ void kv_account(int32_t* ctl, int epoch, int lookups,
+                                           int hits, int claims, int placed) {
+    const int uni = hits + claims;
+    if (uni > ctl[10]) ctl[10] = uni;
+    if (placed > ctl[11]) ctl[11] = placed;
+    if (claims > ctl[12]) ctl[12] = claims;
+    uint64_t* const ctr = (uint64_t*)(ctl + 4);
+    ctr[0] += (uint64_t)placed;
+    ctr[1] += (uint64_t)lookups;
+    ctr[2] += 1u;
+    ctl[0] = epoch;
+}
+
 __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ nsel,
     int32_t* __restrict__ res, int32_t* __restrict__ slot_block,
     int32_t* __restrict__ slot_state, int32_t* __restrict__ ctl,
     const uint8_t* __restrict__ host, uint8_t* __restrict__ cache,
     int32_t* __restrict__ miss_block, int32_t* __restrict__ miss_slot,
-    int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache, int free_at) {
+    int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache, int free_at,
+    int hit_tiles) {
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free, s_hand, s_stop, s_has_ident, s_ovf_flag;
@@ -196,6 +279,20 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     __shared__ int s_wc, s_retry, s_wrap, s_fallback;
 
     const int tid = (int)threadIdx.x;
+
+    /* No hand movement, copies, claims or change to the overflow latch on an
+     * all-hit call. A failed probe left sel, maps, state and ctl untouched. */
+    __shared__ int s_probe_failed;
+    if (hit_tiles && kv_all_hits(miss_block, hit_tiles, &s_probe_failed)) {
+        const int lookups = kv_prefix(tid < hit_tiles ? miss_block[tid] : 0, tid, s_cnt, s_off);
+        __syncthreads();
+        const int hits = kv_prefix(tid < hit_tiles ? miss_slot[tid] : 0, tid, s_cnt, s_off);
+        if (tid == kThreads - 1) {
+            ctl[2] = 0;
+            kv_account(ctl, (int32_t)((uint32_t)ctl[0] + 1u), lookups, hits, 0, 0);
+        }
+        return;
+    }
 
     /* ---- 1. the epoch ---- */
     if (tid == 0) {
@@ -802,19 +899,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     }
 
     /* The union: the distinct slots this call hit or filled, plus the claims it could not place. */
-    if (tid == 0) {
-        const int placed = s_placed;
-        const int uni = s_hits + s_distinct;
-        if (uni > ctl[10]) ctl[10] = uni;
-        if (placed > ctl[11]) ctl[11] = placed;
-        /* The depth the claim list had to hold. */
-        if (s_distinct > ctl[12]) ctl[12] = s_distinct;
-        uint64_t* const ctr = (uint64_t*)(ctl + 4);
-        ctr[0] += (uint64_t)placed;
-        ctr[1] += (uint64_t)s_lookups;
-        ctr[2] += 1u;
-        ctl[0] = epoch;
-    }
+    if (tid == 0) kv_account(ctl, epoch, s_lookups, s_hits, s_distinct, s_placed);
 }
 
 }  // namespace
@@ -852,6 +937,28 @@ static int gen_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
      * its 513, a wide prefill does not and step 7 reads the map. */
     const long long entries = (long long)M * pitch;
     const int ecache = entries <= (long long)(room - cap) ? (int)entries : 0;
+    /* Both scratch vectors hold at least slots words. Restrict this to wide
+     * Hy4 calls, disjoint from the 528-byte free-index path and short decode. */
+    static const bool hit_path = [] {
+        const char* p = std::getenv("RADIANCE_HY4_KV_HIT_TILES");
+        return p && p[0] == '1' && p[1] == '\0';
+    }();
+    int hit_tiles = 0;
+    if (hit_path && bbytes == 4 * 656 && M >= 128 && M <= 65536 && pitch <= 4096 &&
+        entries >= 65536 && slots >= kHitThreads) {
+        hit_tiles = M < kHitThreads ? M : kHitThreads;
+        const dim3 grid(hit_tiles), block(kHitThreads);
+        int rc = GEN_EMIT(stream, kv_hit_tiles<false>, grid, block, 0,
+                          (int32_t*)sel, (const int32_t*)nsel, (const int32_t*)res,
+                          (int32_t*)slot_state, (const int32_t*)ctl, (int32_t*)miss_block,
+                          (int32_t*)miss_slot, M, blocks, slots, pitch, sst_ld);
+        if (rc != RAD_OK) return rc;
+        rc = GEN_EMIT(stream, kv_hit_tiles<true>, grid, block, 0,
+                      (int32_t*)sel, (const int32_t*)nsel, (const int32_t*)res,
+                      (int32_t*)slot_state, (const int32_t*)ctl, (int32_t*)miss_block,
+                      (int32_t*)miss_slot, M, blocks, slots, pitch, sst_ld);
+        if (rc != RAD_OK) return rc;
+    }
     /* Only the selected large-ring decode geometry. The miss list can
      * use at most pow2ceil(entries) words. Its tail must hold the 1024
      * tile counts and two arrays of at most entries ids. Each array
@@ -876,7 +983,7 @@ static int gen_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
                     (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                     (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
                     (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
-                    bbytes, sst_ld, cap, ecache, free_at);
+                    bbytes, sst_ld, cap, ecache, free_at, hit_tiles);
 }
 
 /* ============================================================== the plugin ABI entry point */

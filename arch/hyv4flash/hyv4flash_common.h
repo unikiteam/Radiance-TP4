@@ -72,6 +72,7 @@ struct Shape {
     /* --kv-cache-dtype i8: the sparse latent cache holds the rotated int8 row
      * (r4d_row_i8.h, 656 B at L 512 / R 64); the sliding, indexer, tail and Engram groups stay bf16. */
     bool kv_i8 = false;
+    bool shared_kv = false;  /* one sparse latent mirror, four private rings */
 
     /* This rank's share (set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
@@ -120,6 +121,71 @@ inline rad_op mk_list(RadBuilder* b, const char* name, const std::vector<RadPara
                                  ws.size() ? ws.begin() : nullptr, (int)ws.size());
     return rw(b, h, reads, writes);
 }
+
+/* Both the trunk and DFly write the same sparse group. With exact TP4 all
+ * ranks compute identical latent rows. Only rank zero writes host memory,
+ * while each rank still updates its private ring. Keep the two collectives
+ * in the graph: on page reuse all stage reads must finish before publication,
+ * and no rank may issue a resolve before the writer's system fence. */
+struct LatentStreamStore {
+    rad_op store = 0, init = 0, ready = 0, done = 0;
+    rad_buf marker = 0, peers = 0;
+    bool ring_claim = false;
+
+    int declare(RadBuilder* b, Names& nm, const Shape& s, int layer, bool draft,
+                int64_t rows, rad_buf row) {
+        if (!rad_op_declared(b, "kv_store_streamed"))
+            return s.shared_kv ? refuse("shared latent KV requires kv_store_streamed") : RAD_OK;
+        const int64_t rope = s.sparse.qk_rope;
+        std::vector<RadParam> ps = {
+            RAD_RANGE("M", 1, rows), RAD_INT("head_dim", (s.kv_lora + rope) / 2),
+            RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+            RAD_STR("kv_dtype", s.kv_i8 ? "i8" : "bf16") };
+        if (s.kv_i8) ps.push_back(RAD_INT("rope_dim", rope));
+        auto barrier = [&]() {
+            return mk(b, "all_gather", { RAD_INT("world_size", 4), RAD_INT("numel", 4),
+                       RAD_STR("dtype", "f32") }, {}, { marker }, { peers });
+        };
+        if (s.shared_kv) {
+            const char* claim = std::getenv("RADIANCE_HY4_RING_CLAIM");
+            ring_claim = claim && !std::strcmp(claim, "1");
+            const char* prefix = draft ? "dfly" : "blk";
+            marker = decl_b(b, nm.f("%s.%d.mirror_word", prefix, layer), RAD_F32, { 1, 4 });
+            peers = decl_b(b, nm.f("%s.%d.mirror_peers", prefix, layer), RAD_F32, { 4, 4 });
+            if (!marker || !peers) return RAD_E_INVAL;
+            init = mk(b, "fill", { RAD_RANGE("M", 1, 1), RAD_INT("n", 4),
+                      RAD_STR("dtype", "f32"), RAD_F64("value", 0.0) }, {}, {}, { marker });
+            ready = barrier();
+            ps.push_back(RAD_INT("mirror_rank", s.rank));
+        }
+        store = mk_list(b, "kv_store_streamed", ps, {}, { row }, {});
+        if (s.shared_kv) {
+            done = barrier();
+            if (!store || !init || !ready || !done)
+                return refuse("shared latent KV requires a device writer and TP4 barriers");
+        }
+        return RAD_OK;
+    }
+
+    /* The caller has joined its own staged copy via kv_stage_wait. */
+    void issue(RadCtx* c, const KVStreamLayer& k, rad_buf row, int64_t half, int64_t n,
+               RadOperand slots, rad_kvgroup group, int layer, bool staged) const {
+        if (ready) {
+            RAD_ISSUE_N(c, init, 1, brows(marker, 1));
+            RAD_ISSUE_N(c, ready, 4, brows(marker, 1), brows(peers, 4));
+        }
+        /* Each rank can claim a free identity slot when this pass writes the
+         * page from row zero. Partial appends to absent pages and occupied
+         * slots fall through to kv_resolve, which still runs on every rank.
+         * A stage aliases the ring and uses block ids, never claim there. */
+        const RadOperand args[] = {
+            bcol(row, 0, half, n), bcol(row, half, half, n), slots, kv_cache(group, layer),
+            praw(k.res, RAD_I32, k.blocks), praw2(k.host, RAD_U8, k.blocks, k.bbytes),
+            praw(k.slot_block, RAD_I32, k.slots) };
+        rad_issue(c, store, args, ring_claim && !staged ? 7 : 6, n);
+        if (done) RAD_ISSUE_N(c, done, 4, brows(marker, 1), brows(peers, 4));
+    }
+};
 
 /* An op that must resolve: a graph with a hole would look servable. */
 #define HY4_NEED(h, what)                                                                      \
@@ -573,8 +639,17 @@ struct Trunk {
  * depth-5..7 verify and multi-sequence c=2..8 decode/verify fused). */
 enum { kjRows4 = 64 };
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
-    if (world != 4) return 0;
-    return kjRows4 < max_tok ? kjRows4 : max_tok;
+    if (world != 4 || max_tok <= 0) return 0;
+    // Choose at declaration so the recorded op range and the step's branch agree. Above
+    // the cutoff (all rows for 0), step uses the existing exact reduction and local junction.
+    int64_t limit = kjRows4;
+    if (const char* value = std::getenv("RADIANCE_HY4_JUNCTION_ROWS")) {
+        char* end = nullptr;
+        const long rows = std::strtol(value, &end, 10);
+        if (*value >= '0' && *value <= '9' && *end == '\0' && rows <= kjRows4)
+            limit = rows;
+    }
+    return limit < max_tok ? limit : max_tok;
 }
 
 struct Junction {

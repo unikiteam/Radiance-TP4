@@ -32,12 +32,9 @@ struct GatedMlp {
      * where down is rotated int8 and libr4d serves it: `ff` carries the codes and
      * down declares no quantiser. Byte-identical to silu_mul followed by had_quant_act_i8g. */
     bool gfuse = false;
-    /* The same fold one launch further (decl_gated_fold_iqr, `gemm_nt_q_gated` at i8a8h): the
-     * gate_up GEMM's epilogue writes the codes the pair's gated_had_quant_i8g writes, for the rows
-     * that row serves (M <= 16, `gated_rows`), and the pair stays for the longer ones. Declared
-     * over an IQR gate_up weight only: gemm_iqr_gated decodes that layout. Byte-identical to the
-     * pair (docs/OPS.md, "gemm_nt_q_gated"). It writes the codes only, like the fused gate
-     * it replaces. */
+    /* The gate_up GEMM's epilogue writes the codes of gated_had_quant_i8g directly
+     * for the rows the fold serves (IQR up to 16, opt-in shared i8 up to 64).
+     * Longer calls keep the separate gate and quantisation. */
     rad_op  op_gated = 0;
     int64_t gated_rows = 0;
     /* `feed`: gate_up reads the codes that linear wrote of the same input (Lin::feed). */
@@ -109,6 +106,21 @@ struct GatedMlp {
             op_gated = decl_gated_fold_iqr(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w,
                                            gate_up.ws, { in_fold.q8, in_fold.s8 },
                                            { ff.q8, ff.s8 }, &gated_rows);
+        /* Hy4.1 TP4 shared experts, not the routed IQR weights. For this
+         * 768 x 3072 gate_up the fused and separate K reductions both use
+         * eight waves through 32 rows, four through 64. DFly's wider gate
+         * does not share this property, so it keeps the original pair. */
+        const char* fold = std::getenv("RADIANCE_HY4_GATED_I8");
+        if (fold && !std::strcmp(fold, "1") && !taps_on() && g.world == 4 && feed &&
+            gfuse && !act.want_x && gate_up.N == 768 && gate_up.K == 3072 &&
+            gate_up.i8_rot && gate_up.w_dtype == RAD_I8 && gate_up.w_group == RAD_SCALE_GROUP &&
+            !gate_up.iqr && gate_up.ws && in_fold.q8 && in_fold.s8 && in_fold.g8 == RAD_SCALE_GROUP &&
+            (in_fold.q8_fed ? in_fold.q8_rot : gate_up.op_q != 0) &&
+            ff.q8_fed && ff.q8_rot && ff.g8 == RAD_SCALE_GROUP &&
+            rad_op_declared(b, "gemm_nt_q_gated"))
+            op_gated = decl_gated_fold_i8(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w,
+                                          gate_up.ws, { in_fold.q8, in_fold.s8 },
+                                          { ff.q8, ff.s8 }, &gated_rows);
         down.fed_codes = gfuse ? &ff : nullptr;
         RAD_ARCH_TRY(down.declare(b, nm, g, dn_name, s.n_embd, ff_w, RAD_SHARD_COL, grp,
                                   { nm.ckpt("%s.down_proj.weight", mp) }, ff, y));
@@ -179,8 +191,8 @@ struct GatedMlp {
     }
 };
 
-/* Shared arm stages for MoeQ's `side` (SideOps): through stage k at at(k), whatever is
- * left at flush(). */
+/* MoeQ::Beside issues the shared arm on the same lane as the routed experts. A flush
+ * after the pass also covers a path that did not call the hook. */
 struct SharedSide {
     RadCtx*         c = nullptr;
     const GatedMlp* m = nullptr;
@@ -191,7 +203,7 @@ struct SharedSide {
         while (next <= k && next < 3) m->stage(c, x, y, T, next++);
     }
     void flush() { upto(2); }
-    static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
+    static void issue(RadCtx*, void* arg) { static_cast<SharedSide*>(arg)->flush(); }
 };
 
 /* The routed arm's activation codes (MoeWire::declare). */
@@ -292,9 +304,10 @@ struct Ffn {
     Lin lat_in{}, lat_out{};
     MoeQ moe{};
     GatedMlp shared{};
-    /* The shared arm rides MoeQ's pass (SharedSide): its buffers are marked
-     * concurrent at declare. */
+    /* A shared arm with independent scratch can run before latent_out. For a short
+     * decode pass it can also start inside MoeQ, behind the routed gate_up. */
     bool shared_side = false;
+    bool shared_beside = false;
     rad_op op_join = 0, op_ar = 0;
     rad_weight post_gain = 0;
     rad_op op_post_norm = 0;
@@ -472,6 +485,9 @@ struct Ffn {
              * which nothing in the routed span writes, and writes only its own buffers. */
             shared_side = shared.writes_own_only();
             if (shared_side) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
+            const char* beside = std::getenv("RADIANCE_HY4_SHARED_BESIDE");
+            shared_beside = shared_side && g.world == 4 && !taps_on() && !calib_dir() &&
+                            beside && !std::strcmp(beside, "1");
             op_join = mk(b, "add",
                          { RAD_RANGE("M", 1, T), RAD_INT("n", s.n_embd), RAD_STR("dtype", "bf16") },
                          {}, { w.routed, w.sout }, { w.routed });
@@ -559,12 +575,16 @@ struct Ffn {
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
-            if (shared_side) {
-                /* The shared arm behind the router's and the routed GEMMs' launches. */
-                moe.step(c, batch);
-                shared.step(c, xf, w.sout, T);
+            if (shared_beside && batch->phase == RAD_PHASE_DECODE && T <= 64 && T <= moe.c.rows) {
+                /* The junction or lat_in has already produced the shared input. Its codes
+                 * stay live through the declared shared projection. Only the independent
+                 * scratch marked above moves ahead of the routed down projection. */
+                SharedSide arm{ c, &shared, xf, w.sout, T };
+                moe.step(c, batch, MoeQ::Beside{ SharedSide::issue, &arm });
+                arm.flush();
             } else {
                 moe.step(c, batch);
+                if (shared_side) shared.step(c, xf, w.sout, T);
             }
             t_logits.step(c, brows(w.moe.logits, T), T);
             t_ids.step(c, brows(w.moe.ids, T), T);

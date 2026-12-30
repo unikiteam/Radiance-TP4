@@ -13,6 +13,9 @@ Each comparison uses **252k input tokens per request**. Prefill measures how fas
 | [Qwen3.8 Flash-Next](docs/tp4/benchmarks.md#reserving-space-for-index-keys) | Concurrent decoders (12 requests) | 5 | **12** | **2.40×** |
 | [Muse Glimmer 1.5 30B](docs/tp4/benchmarks.md#muse-glimmer-15-30b) | Decode, two clients combined | 20.7 tok/s | **124.8 tok/s** | **6.03×** |
 | [DeepSeek V4.1 Flash](docs/tp4/benchmarks.md#reducing-pauses-during-prefill) | Prefill, one request | 3,421 tok/s | **5,031 tok/s** | **1.47×** |
+| [Hy4.1 Flash](tools/tp4/hy41/README.md#at-252k-per-request) | Cold prefill, 16 requests combined | 3,944 tok/s | **5,063 tok/s** | **1.28×** |
+
+Hy4.1 Flash finished **16 full 262,144-token contexts** on four R9700s with 256 GiB of host RAM. The prefill comparison above uses the same 16 uncached documents on two streamed KV configurations. When we changed the questions and kept the documents, all 16 streams started within **9.27 seconds**, down from 796 seconds cold.
 
 Nano’s first token arrived in **23.0 seconds**, down from 73.7. We used the same uncached prompt and generated 512 tokens on both 2.10.1 and the tuned 2.13 build. On a [shorter 65k prompt](docs/tp4/interactive-213.md#nano-production-comparison), the tuned build reached **11,556 prefill** and **151.0 decode tokens/s**.
 
@@ -33,6 +36,21 @@ See the 2.13 launch settings for [Nano](docs/tp4/profiles.md#nemochonk-nano) and
 
 [8k and 65k tests](docs/tp4/interactive-213.md) · [Full capacity benchmarks](docs/tp4/benchmarks.md#throughput-table-method) · [Capacity data (CSV)](docs/tp4/throughput.csv) · [Benchmark client](tools/tp4/README.md)
 
+### Hy4.1 Flash on Radiance 2.13
+
+The [Hy4.1 profile and tests](tools/tp4/hy41/README.md) compare the original 16-slot server with our 32-slot setup on the same host. We measured single requests at shorter lengths and tested 252k with 16 clients.
+
+| Workload | Original | Optimized |
+| --- | ---: | ---: |
+| 8k cold, single-request prefill | 6,332 tok/s | 6,071 tok/s |
+| 8k cold, single-request decode | 136.5 tok/s | 138.2 tok/s |
+| 8k edited, time to first token | 1.32 s | **0.13 s** |
+| 32k cold, single-request decode | 134.6 tok/s | 118.4 tok/s |
+| 32k edited, time to first token | 1.52 s | **0.18 s** |
+| 32 × 1,536 input tokens, aggregate decode | 708 tok/s | **1,061 tok/s** |
+
+For **16 independent reports** on cached 252k documents, Hy4.1 generated **443 tok/s** across clients during decode and **251 tok/s** including prompt processing. The median client saw **23.8 tok/s**. The full-context test used copying to keep all streams active for over three minutes. The report task gives a better estimate for original writing.
+
 ## How many long requests should run together?
 
 Earlier capacity tests reached **48 simultaneous Nano decoders** and **30 DeepSeek decoders**. The last Nano client waited **74 minutes** for its first token. The last DeepSeek client waited **55 minutes**. For interactive use we budget **16 full contexts on Nano** and **8 on DeepSeek**, leaving room for shorter requests.
@@ -45,6 +63,7 @@ When that budget fills, [extra long requests wait](docs/tp4/interactive-213.md#c
 - **Flash-Next** reached 12 concurrent requests by reserving GPU memory for index keys. In a separate 16-client test, [sharing each KV head](docs/tp4/benchmarks.md#sharing-the-host-copy) between two GPUs let **all 16 finish** with a 48 GiB host cache. Private copies reached 13 before preemption.
 - **Glimmer** moved from one model on four GPUs to two replicas on two GPUs each. We also reduced the draft from 15 tokens to three and lowered the batch limit.
 - **DeepSeek** saves fewer checkpoints during long prompts and keeps the ones at conversation boundaries. With shared prefixes and larger caches, [56 returning requests](docs/tp4/benchmarks.md#keeping-conversations-resumable) spent **28 seconds** waiting for first tokens in total, down from 131.
+- **Hy4.1 Flash** shares one INT8 KV copy in host RAM across all four GPUs and rotates long prefill chunks to reduce repeated transfers. The active cache grew from **855k to 4.46M tokens**. With 16 long requests active, four priority queries got their first tokens in **189–204 ms** while a 17th long request waited and then completed.
 
 ## Try it locally
 

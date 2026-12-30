@@ -425,6 +425,12 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "hyv4flash_dfly21_test")
+      # Replay the indexer's issued FP8 score and top-k slices on the CPU.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libref/ref_dsa.cpp
+                                 ${CMAKE_SOURCE_DIR}/libref/ref_qsa.cpp)
+      target_compile_options(${n} PRIVATE -ffp-contract=off)
+    endif()
     if(n STREQUAL "flashvsr_arch_test")
       # The parity case reads the release itself.
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp

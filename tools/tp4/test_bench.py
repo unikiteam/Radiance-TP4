@@ -112,6 +112,9 @@ class TestBench(unittest.TestCase):
             lines = ['radiance:decode_tokens_total{model_name="other",engine="0"} 120',
                      f'radiance:prefill_tokens_total{{{model}}} {n * 48}',
                      f'radiance:decode_tokens_total{{{model}}} {n * 5}',
+                     f'radiance:kv_stream_misses_total{{{model}}} {n * 2}',
+                     f'radiance:kv_stream_bytes_total{{{model},dir="in"}} {n * 5248}',
+                     f'radiance:kv_stream_bytes_total{{{model},dir="out"}} {n * 111}',
                      f'radiance:draft_tokens_total{{{model}}} {n * 4}',
                      f'radiance:draft_accepted_total{{{model}}} {n * 2 + 3}']
             if n > 10:
@@ -125,6 +128,9 @@ class TestBench(unittest.TestCase):
         self.assertEqual(engine['decode_tokens'], 5)
         self.assertEqual(engine['draft_acceptance'], 0.5)
         self.assertEqual(engine['acceptance.0'], 2/3)
+        self.assertEqual(engine['kv_stream_bytes'], 5248)
+        self.assertEqual(engine['bytes_per_stream_miss'], 2624)
+        self.assertEqual(results['summary']['p95_ttft_s'], results['requests'][0]['ttft_s'])
         self.assertEqual(results['summary']['max_stream_gap_s'], results['requests'][0]['max_stream_gap_s'])
 
     def test_counter_reset(self):

@@ -66,6 +66,24 @@ struct StagePipe {
     }
 };
 
+/* Policy is fixed for the lifetime of a context. Check the actual KV layout
+ * separately: the same architecture can also serve a different cache dtype. */
+enum class WarmPath { Off, Nemo, Hy4 };
+
+WarmPath warm_path(const Ctx* c) {
+    const char* arch = c->program() ? c->program()->meta.arch_id : nullptr;
+    if (!arch) return WarmPath::Off;
+    auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "1") == 0;
+    };
+    if (!std::strcmp(arch, "mistrallarge5") && enabled("RADIANCE_NEMO_WARM_KV"))
+        return WarmPath::Nemo;
+    if (!std::strcmp(arch, "hyv4flash") && enabled("RADIANCE_HY4_WARM_KV"))
+        return WarmPath::Hy4;
+    return WarmPath::Off;
+}
+
 /* Per-Ctx staging state, keyed by Ctx* rather than thread_local so Ctx::shutdown() on another
  * thread reliably drains and destroys its DMA event/ride before the host mirror is freed. */
 struct StageState {
@@ -76,8 +94,8 @@ struct StageState {
     StagePipe  pipe;
     StageSrc   src;
     bool       warned_ride = false;
-    /* Only the streamed SDSA group can enter here. Keep the existing bulk
-     * sink/tail fill on a cold first prefill. */
+    /* Keep the existing bulk sink/tail fill on a cold first prefill. */
+    WarmPath   warm = WarmPath::Off;
     int        warm_group = -1;
 };
 
@@ -91,6 +109,7 @@ StageState* stage_state(const Ctx* c, bool create) {
     if (it != g_stages.end()) return it->second.get();
     if (!create) return nullptr;
     auto st = std::make_unique<StageState>();
+    st->warm = warm_path(c);
     StageState* p = st.get();
     g_stages.emplace(c, std::move(st));
     return p;
@@ -101,41 +120,49 @@ bool trace_stage() {
     return on;
 }
 
-bool warm_enabled(const Ctx* c) {
-    static const bool on = [] {
-        const char* v = std::getenv("RADIANCE_NEMO_WARM_KV");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    const char* arch = on && c->program() ? c->program()->meta.arch_id : nullptr;
-    return arch && std::strcmp(arch, "mistrallarge5") == 0;
+bool warm_layout(WarmPath path, const Ctx* c, const KVPoolBinding& kb,
+                 const RadKVGroupBatch& g, int64_t layers) {
+    if (path == WarmPath::Nemo)
+        return g.block_size == 1 && g.stream->block_bytes == 528;
+    if (path != WarmPath::Hy4 || g.block_size != 4 || g.stream->block_bytes != 4 * 656 ||
+        kb.dtype != RAD_I8 || !c->program() || g.group >= c->program()->kv_groups.size())
+        return false;
+    const auto& info = c->program()->kv_groups[g.group];
+    return info.name == "kv_latent_sparse" && !info.zero && !info.dense_read &&
+           info.decl.kind == RAD_KV_FULL && info.decl.dtype == RAD_I8 &&
+           info.decl.n_head_kv == 1 && info.decl.head_dim == 288 &&
+           info.decl.state_dim[0] == 656 && info.block_size == 4 &&
+           layers > 0 && layers == (int64_t)info.layers.size();
 }
 
 /* Stage and ring alias the same allocation. Before any stage writes, evict:
  *  1. the physical slots its mirror copies overwrite, including joined gaps;
- *  2. the physical slots written directly by kv_store_fp8ds;
- *  3. every layer's previous mapping for a token being written. Otherwise
+ *  2. the physical slots written directly by the staged identity store;
+ *  3. every layer's previous mapping for a block being written. Otherwise
  *     kv_store_streamed, which sees res but no reverse map in Stage, could write to an
  *     old ring slot inside the stage and corrupt another token there.
  * A mixed batch need not evict an entire decoder's history merely because its
  * last token changed. The slot map was uploaded on this rank's compute stream
  * before run_step. No device metadata is read back or cached on the host. */
-bool warm_prune(Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g, int64_t tokens,
-                int64_t blocks, int64_t layers) {
+bool warm_prune(WarmPath path, Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g,
+                int64_t tokens, int64_t blocks, int64_t layers) {
     const RadKVStream& k = *g.stream;
-    if (g.block_size != 1 || k.block_bytes != 528 || !g.slot_mapping || !kb.base ||
+    const int64_t bb = k.block_bytes;
+    if (!warm_layout(path, c, kb, g, layers) || !g.slot_mapping || !kb.base ||
         !k.host || !k.res || !k.slot_block || !k.slot_state || !k.ctl ||
         blocks <= 0 || blocks > INT32_MAX || k.slots <= 0 || k.slots >= blocks ||
         layers <= 0 || layers > INT32_MAX / k.slots || tokens <= 0 || tokens > INT32_MAX / layers ||
-        k.host_layer_stride != blocks * 528 || k.host_bytes % k.host_layer_stride ||
-        kb.ring.layer_stride != k.slots * 528 || kb.ring.bytes != layers * k.slots * 528 ||
+        k.host_layer_stride != blocks * bb || k.host_bytes % k.host_layer_stride ||
+        kb.ring.layer_stride != k.slots * bb || kb.ring.bytes != layers * k.slots * bb ||
         kb.stage.bytes != k.host_layer_stride || kb.stage_runs.empty()) return false;
     const auto& ranges = kb.has_copy_runs ? kb.copy_runs : kb.stage_runs; // as in stage_src()
     for (const KVStageRun& r : ranges)
-        if (r.off < 0 || r.off % 528 || r.bytes <= 0 || r.bytes % 528 ||
+        if (r.off < 0 || r.off % bb || r.bytes <= 0 || r.bytes % bb ||
             r.off > kb.stage.bytes - r.bytes) return false;
 
     const WarmKV a{k.res, k.slot_block, k.slot_state, g.slot_mapping, (uint32_t)blocks,
-                   (uint32_t)k.slots, (uint32_t)layers, (uint32_t)tokens};
+                   (uint32_t)k.slots, (uint32_t)layers, (uint32_t)tokens,
+                   g.block_size == 4 ? 2u : 0u};
     const bool host = device_is_host();
     if (host && rad_stream_sync(c->stream()) < 0) return false;
     auto drop = [&](WarmOp op, uint32_t start, uint32_t count) {
@@ -150,7 +177,7 @@ bool warm_prune(Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g, int64
 #endif
     };
     for (const KVStageRun& r : ranges)
-        if (!drop(WarmOp::Copy, (uint32_t)(r.off / 528), (uint32_t)(r.bytes / 528))) return false;
+        if (!drop(WarmOp::Copy, (uint32_t)(r.off / bb), (uint32_t)(r.bytes / bb))) return false;
     return drop(WarmOp::Store, 0, a.tokens) && drop(WarmOp::Owner, 0, a.layers * a.tokens);
 }
 
@@ -245,12 +272,13 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             /* Re-prune each staged pass, including the serial drafter. Closing
              * the gate forces a real resolve on return, even for small ids. */
             if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(gi_warm, false);
-            if (warm_prune(c, *kb, b->kv[i], b->n_tok, blocks, layers)) {
+            const char* model = st.warm == WarmPath::Hy4 ? "Hy4.1" : "NemoChonk";
+            if (warm_prune(st.warm, c, *kb, b->kv[i], b->n_tok, blocks, layers)) {
                 static std::atomic<bool> said{false};
                 if (log_once(said))
-                    RAD_INFO("NemoChonk warm KV: selective eviction active, %lld layers x %lld "
+                    RAD_INFO("%s warm KV: selective eviction active, %lld layers x %lld "
                              "slots, %lld incoming tokens; see kv streaming lookups/misses",
-                             (long long)layers, (long long)ks->slots, (long long)b->n_tok);
+                             model, (long long)layers, (long long)ks->slots, (long long)b->n_tok);
             } else {
                 /* A partial launch may already have evicted some rows. Wipe
                  * even on a second consecutive Stage pass. Keep the resolve
@@ -261,13 +289,13 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     kb->stage_dirty = false;  // force a fresh clear if kvstage_run is entered
                     kb->handoff_runs.clear();
                     kb->handoff_valid = false;
-                    rad_step_fail(c, "NemoChonk warm KV: full map reset failed");
+                    rad_step_fail(c, "warm KV: full map reset failed");
                     continue;
                 }
                 static std::atomic<bool> said{false};
                 if (log_once(said))
-                    RAD_WARN("NemoChonk warm KV: unsupported stage or launch failure, "
-                             "falling back to full map reset and demand refill");
+                    RAD_WARN("%s warm KV: unsupported stage or launch failure, "
+                             "falling back to full map reset and demand refill", model);
             }
             kb->stage_dirty = true; // both paths handled invalidation before the first ride
         }
@@ -367,9 +395,13 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 }
             }
         }
-        if (kb->depth == 0 && warm_enabled(c))
-            st.warm_group = (!kb->stage_dirty && cov == 0 && b->phase == RAD_PHASE_DECODE &&
-                             bb == 528 && b->kv[i].block_size == 1) ? gi_warm : -1;
+        if (kb->depth == 0 && st.warm != WarmPath::Off) {
+            /* Hy resolves even in covered decode. Preserve those maps on
+             * the first prompt that takes a running batch past the ring. */
+            const bool mapped = cov == 0 || (st.warm == WarmPath::Hy4 && cov == 1);
+            st.warm_group = (!kb->stage_dirty && mapped && b->phase == RAD_PHASE_DECODE &&
+                             warm_layout(st.warm, c, *kb, b->kv[i], layers)) ? gi_warm : -1;
+        }
         /* The history one layer can read, up to the longest sequence's end, for the report. */
         if (kb->stage.bytes > 0 && b->kv[i].block_size > 0 && b->kv[i].stream->block_bytes > 0) {
             const int64_t reach = b->max_ctx_len + b->max_q_len;

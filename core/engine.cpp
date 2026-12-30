@@ -4450,6 +4450,21 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             std::vector<char> ok(jobs.size(), 1);
             {
                 std::lock_guard<std::mutex> tlk(tierx_mu_);
+                if (cfg_.hy_stream_prefix) {
+                    /* A host row can be read by ANY rank. A wait on the writer's
+                     * stream alone cannot protect the previous tenant of an id.
+                     * Fence all readers before the CPU writes any mirror bytes.
+                     * Conservatively invalidate all private rings on a cold restore.
+                     * Regular warm hits never reach this branch. */
+                    for (auto& r : ranks_) {
+                        if (rad_dev_set(r->device) != RAD_OK)
+                            fatal("cannot select a shared KV reader for restore");
+                        kvstage_drain(&r->ctx);
+                        if (r->ctx.quiesce() != RAD_OK ||
+                            r->kv.invalidate_stream_for_restore(r->ctx.stream()) != RAD_OK)
+                            fatal("cannot safely invalidate the KV ring for restore");
+                    }
+                }
                 for (auto& r : ranks_) {
                     std::vector<char> mine;
                     (void)r->tierx.issue_restore(jobs, r->ctx.stream(), &mine);

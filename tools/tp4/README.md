@@ -1,5 +1,10 @@
 # TP4 streaming benchmark
 
+[Hy4.1 trial profiles](hy41/README.md) cover bounded active KV, prefix reuse, index scoring and decode.
+With `--radiance-metrics` the report includes the available KV miss, input byte, checkpoint,
+preemption and rejection counters. The stream byte counter measures the resolver's reads.
+Use stage tracing to measure prefill transfers separately.
+
 Measure one burst of independent chat requests with Python 3.9+ and the standard library. The client starts no servers and changes no server settings. **Without `--run` it sends nothing**, including tokenizer calls. The default plan uses one client, eight synthetic records and at most 64 generated tokens.
 
 ```sh

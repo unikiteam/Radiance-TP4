@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -81,7 +82,9 @@ def summarize(rows):
     rates = [r['client_decode_tps'] for r in rows if r['client_decode_tps'] is not None]
     inputs = sum(r['input_tokens'] for r in rows)
     outputs = sum(r['output_tokens'] for r in rows)
-    return dict(input_tokens=inputs, output_tokens=outputs,
+    # Nearest-rank p95 also works for a single client.
+    p95 = sorted(r['ttft_s'] for r in rows)[math.ceil(.95 * len(rows)) - 1]
+    return dict(input_tokens=inputs, output_tokens=outputs, p95_ttft_s=p95,
                 cached_tokens=sum(cached) if None not in cached else None,
                 wall_s=wall, last_first_s=first, median_ttft_s=statistics.median(r['ttft_s'] for r in rows),
                 effective_input_tps=inputs/first if first > 0 else None,
@@ -146,13 +149,18 @@ def post(url, body):
     return request
 
 
-# The Radiance exporter uses a fixed model, engine and optional position label order.
+# The Radiance exporter uses model, engine and optional position/direction labels.
 # Take differences around a single isolated burst. Never use process-lifetime ratios.
 COUNTERS = {
     'prefill_tokens', 'decode_tokens', 'engine_steps_decode', 'engine_step_seconds_decode',
     'engine_steps_mixed', 'engine_steps_prefill', 'draft_tokens', 'draft_accepted',
     'draft_position_accepted', 'draft_position_reached', 'suffix_rows', 'suffix_accepted',
     'mixed_step_target_steps', 'mixed_step_target_misses', 'attn_cached_tokens',
+    'kv_stream_misses', 'kv_stream_bytes', 'draft_gated_steps',
+    'prefix_checkpoint_tokens', 'linear_cached_tokens', 'prefix_window_seed_failures',
+    'prefix_restore_cuts', 'draft_window_stale_ckpt',
+    'prefix_cache_evictions', 'prefix_cache_ckpt_evictions', 'linear_checkpoints_written',
+    'http_admission_rejected', 'client_disconnect', 'stream_overflow',
 }
 
 
@@ -162,7 +170,7 @@ def snapshot(args):
         request.add_unredirected_header('Authorization', 'Bearer ' + os.environ['TP4_BENCH_API_KEY'])
     labels = r'\{model_name=' + re.escape(json.dumps(args.model, ensure_ascii=False))
     pattern = re.compile(r'(radiance:\w+|vllm:num_preemptions)_total' + labels +
-                         r',engine="0"(?:,position="(\d+)")?\}\s+(\S+)')
+                         r',engine="0"(?:,position="(\d+)"|,dir="in")?\}\s+(\S+)')
     values = {}
     with urllib.request.urlopen(request, timeout=args.timeout) as response:
         for line in response:
@@ -184,6 +192,8 @@ def counters(before, after):
         raise ValueError('Radiance counters reset during benchmark')
     if diff.get('draft_tokens'):
         diff['draft_acceptance'] = diff['draft_accepted'] / diff['draft_tokens']
+    if diff.get('kv_stream_misses') and 'kv_stream_bytes' in diff:
+        diff['bytes_per_stream_miss'] = diff['kv_stream_bytes'] / diff['kv_stream_misses']
     for name in after:
         if name.startswith('draft_position_reached.') and diff[name]:
             pos = name.split('.')[1]

@@ -1204,6 +1204,9 @@ struct Config {
     /* Derived: whether a group streams, set by kvstream_cap_probe before the pool is sized (a
      * streamed group's ceiling is its ring and stage, not its cache); the KV MiB rounding reads it. */
     bool kv_streams = false;
+    /* A separate idle cache for exact Hy4.1 TP4 with one shared latent mirror.
+     * Derived during planning; enabling the mirror alone does not opt in. */
+    bool hy_stream_prefix = false;
     /* A rank's pinned host pool for weights. --host-pool-mib states all the ranks' together and
      * config_parse divides it by --tp. */
     int64_t host_pool_mib = 0;

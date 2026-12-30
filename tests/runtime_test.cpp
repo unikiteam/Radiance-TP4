@@ -2022,7 +2022,7 @@ TEST(kv_pools_bind_each_layer_to_its_place_in_the_group) {
 /* Exercise the same per-work-item eviction as the HIP dispatches. Sparse DMA
  * ranges straddle a layer boundary, the same id can occupy different slots
  * in every layer, and a negative padding id must be ignored. */
-TEST(nemo_warm_kv_only_evicts_aliased_bytes_and_rewritten_owners) {
+static void check_warm_kv_evictions(uint32_t shift) {
     constexpr uint32_t slots = 7, layers = 3;
     for (const uint32_t blocks : {13u, 32u}) { // stage either smaller or larger than ring
         for (uint32_t seed = 0; seed < blocks; ++seed) {
@@ -2037,9 +2037,13 @@ TEST(nemo_warm_kv_only_evicts_aliased_bytes_and_rewritten_owners) {
                 state[2 * i + 1] = 3;
             }
             const auto owners = reverse;
-            const int32_t ids[] = {-1, 2, 2, (int32_t)blocks - 1, 8};
+            /* DMA names blocks directly. Slot mapping names individual tokens,
+             * including two writes to the same block and a partial last page. */
+            const int32_t width = 1 << shift;
+            const int32_t ids[] = {-1, 2 * width, 3 * width - 1,
+                                   (int32_t)blocks * width - 1, 8 * width + (int32_t)(seed % width)};
             const rad::WarmKV a{res.data(), reverse.data(), state.data(), ids, blocks,
-                                slots, layers, 5};
+                                slots, layers, 5, shift};
             for (int pass = 0; pass < 2; ++pass) {
                 for (uint32_t i = 6; i < 10; ++i) rad::warm_drop(a, rad::WarmOp::Copy, i);
                 rad::warm_drop(a, rad::WarmOp::Copy, blocks - 2);
@@ -2060,6 +2064,112 @@ TEST(nemo_warm_kv_only_evicts_aliased_bytes_and_rewritten_owners) {
                 CHECK(res == expected);
             }
         }
+    }
+}
+
+TEST(nemo_warm_kv_only_evicts_aliased_bytes_and_rewritten_owners) {
+    check_warm_kv_evictions(0);
+}
+
+TEST(hy4_warm_kv_invalidates_whole_blocks_even_for_partial_token_updates) {
+    check_warm_kv_evictions(2);
+}
+
+/* Exercise the Stage -> Ring handoff on the host driver. The trunk writes
+ * the last row of block 7. A second staged pass uses the same allocation
+ * with a different token map. The DFly decode that follows must see both
+ * invalidations and still-warm unrelated blocks. */
+TEST(hy4_warm_kv_keeps_survivors_and_resets_unsupported_stages) {
+    constexpr int blocks = 10, layers = 2, slots = 4, bb = 4 * 656;
+    enum Mode { Disabled, Scrambled, WrongGroup, BadRun, Covered };
+    for (const Mode mode : {Disabled, Scrambled, WrongGroup, BadRun, Covered}) {
+        std::vector<uint8_t> host(layers * blocks * bb, 0x4a), pool(blocks * bb, 0);
+        std::vector<int32_t> res(layers * blocks, -1), state(2 * layers * slots, 9);
+        std::vector<int32_t> reverse = {2, 7, 6, 9, 5, 6, 7, 3};
+        if (mode == Covered) reverse = {0, 1, 2, 3, 0, 1, 2, 3};
+        for (int i = 0; i < layers * slots; ++i)
+            res[(i / slots) * blocks + reverse[i]] = i % slots;
+        int32_t ctl[16]{}, ids[6] = {7 * 4 + 3, -1};
+        RadKVStream ks{host.data(), res.data(), reverse.data(), state.data(), ctl,
+                       bb, blocks * bb, slots, layers * blocks * bb, 0};
+        RadKVGroupBatch g{};
+        g.group = 1;
+        g.slot_mapping = ids;
+        g.stream = &ks;
+        g.block_size = 4;
+        Fixture f;
+        f.P.meta.arch_id = "hyv4flash";
+        f.P.kv_groups.resize(2);
+        auto& info = f.P.kv_groups[1];
+        info.name = mode == WrongGroup ? "kv_index_keys" : "kv_latent_sparse";
+        info.decl.kind = RAD_KV_FULL;
+        info.decl.dtype = RAD_I8;
+        info.decl.head_dim = 288;
+        info.decl.n_head_kv = 1;
+        info.decl.state_dim[0] = 656;
+        info.layers = {0, 1};
+        info.block_size = 4;
+        info.bytes_per_block = layers * bb;
+        rad::KVGroupPlan plan;
+        plan.kind = RAD_KV_FULL;
+        plan.base = pool.data();
+        plan.n_blocks = blocks;
+        plan.n_slots = slots;
+        plan.n_layers = layers;
+        plan.block_size = 4;
+        plan.depth = 1;
+        plan.bytes_per_block = layers * bb;
+        plan.pool_bytes = pool.size();
+        rad::bind_kv_pools(f.P, [&](int32_t i) { return i == 1 ? &plan : nullptr; }, &f.kv);
+        f.batch.n_kv_groups = 1;
+        f.batch.kv = &g;
+        REQUIRE_OK(f.start());
+        const char* key = "RADIANCE_HY4_WARM_KV";
+        const char* old = std::getenv(key);
+        const bool had_value = old != nullptr;
+        const std::string saved = old ? old : "";
+        setenv(key, mode == Disabled ? "0" : "1", 1);
+        ks.covered = mode == Covered ? 1 : 0;
+        const int start = f.step(1, 0, [](Ctx&) {});
+        if (had_value) setenv(key, saved.c_str(), 1);
+        else unsetenv(key);
+        REQUIRE_OK(start);
+        ks.covered = 0;
+        auto* kb = f.ctx.kv_binding(1);
+        REQUIRE(kb && kb->has_stage);
+        kb->stage_runs = {{3 * bb, 5 * bb}};
+        kb->has_copy_runs = true;
+        kb->copy_runs = {{3 * bb, 2 * bb}};  // overwrites 0:3 and 1:0
+        auto stage = [](Ctx& c) { CHECK_EQ(rad::kvstage_run(&c, 1, 0, false), 1); };
+        CHECK_OK(f.step(2, 1, stage));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        CHECK_EQ(pool[3 * bb], 0x4a);
+        if (mode == Scrambled)
+            CHECK(reverse == std::vector<int32_t>({2, -1, 6, -1, -1, 6, -1, -1}));
+        ids[0] = 6 * 4 + 1;
+        ids[1] = 6 * 4 + 2;
+        kb->copy_runs.clear();  // no previous history, only the new rows
+        if (mode == BadRun) kb->copy_runs.push_back({bb, bb / 2});  // unsupported partial DMA
+        CHECK_OK(f.step(2, 2, stage));
+        f.batch.draft_pass = 1;
+        f.batch.phase = RAD_PHASE_DECODE;
+        f.batch.n_tok = 6;
+        f.batch.n_spec = 5;
+        rad::kvstream_enter(&f.ctx, &f.batch);
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        CHECK(!kb->stage_dirty);
+        CHECK_EQ(kb->depth, 0);
+        std::vector<int32_t> expected(layers * blocks, -1), live(layers * slots, -1);
+        if (mode == Scrambled) live[0] = 2;
+        if (mode == Covered) live = {0, 1, 2, -1, -1, 1, -1, -1};
+        CHECK(reverse == live);
+        for (int i = 0; i < layers * slots; ++i) {
+            const bool kept = live[i] >= 0;
+            if (kept) expected[(i / slots) * blocks + live[i]] = i % slots;
+            CHECK_EQ(state[2 * i], kept ? 9 : 0);
+            CHECK_EQ(state[2 * i + 1], kept ? 9 : 0);
+        }
+        CHECK(res == expected);
     }
 }
 

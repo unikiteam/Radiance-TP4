@@ -887,8 +887,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 "copy finished conversations' KV to host memory, up to N MiB,\n"
                 "                                    so their VRAM can go to experts and a return restores\n"
                 "                                    instead of re-prefilling. A full tier drops its least\n"
-                "                                    recently used entries. 0 is off. Off while a KV group\n"
-                "                                    streams (--kv-resident)",
+                "                                    recently used entries. 0 is off. Streaming disables this\n"
+                "                                    tier by default (Hy4.1 TP4 can opt in, see KV-STREAMING.md)",
                 &Config::prefix_cache_mib, 0, INT32_MAX, "0 (off)"),
         opt_int_s("--prefix-cache-ttl", "S",
                 "seconds a cached conversation no request uses is kept, in VRAM\n"

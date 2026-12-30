@@ -19,6 +19,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include <set>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -14171,6 +14172,39 @@ void nano_fixed_mtp2(Fixture& f) {
 }
 
 namespace {
+struct Hy4TailFixture : TailFixture {
+    Hy4TailFixture() {
+        prog.meta.arch_id = "hyv4flash";
+        cfg.prefill_tail_64 = false;
+        cfg.checkpoint_interval = pc.interval = 8192;
+        cfg.checkpoint_slots = 64;
+        cfg.checkpoint_policy = "tip-only";
+    }
+};
+
+struct Hy4StreamFixture : Hy4TailFixture {
+    alignas(16) uint8_t mirror[256]{};
+    alignas(16) int32_t dummy[16]{};
+    Hy4StreamFixture() {
+        cfg.max_seqs = 16;
+        cfg.kv_streams = true;
+        cfg.sched_policy = Config::SchedPolicy::Throughput;
+        add_stream_group(*this);
+        kv.setup(prog.kv_groups, cfg.max_ctx, 65536, 64);
+        kv.streams = true;
+        kv.stream.host = mirror;
+        kv.stream.res = kv.stream.slot_block = kv.stream.slot_state = kv.stream.ctl = dummy;
+        kv.stream.block_bytes = 64;
+        kv.stream.slots = 8;
+    }
+    uint64_t prompt(int n = 40960, int gen = 1, int priority = 0) {
+        auto r = request(n, gen);
+        r->prompt[0] = (int32_t)r->id;
+        r->priority = priority;
+        return add(std::move(r));
+    }
+};
+
 struct NanoTailFixture : Fixture {
     NanoTailFixture() : Fixture(8192, 64, 4096, 32768) {
         nano_fixed_mtp2(*this);
@@ -14183,6 +14217,272 @@ struct NanoTailFixture : Fixture {
         cfg.checkpoint_slots = 48;
     }
 };
+}
+
+TEST(hy4_isolation_rotates_long_streamed_prefills_and_reduces_staged_history) {
+    int64_t staged[2]{};
+    for (int isolate : {0, 1}) {
+        PrefixTestEnv env("RADIANCE_HY4_ISOLATE_PREFILL", isolate);
+        Hy4StreamFixture f;
+        REQUIRE_OK(f.start());
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 16; ++i) ids.push_back(f.prompt());
+        std::set<uint64_t> round;
+        int full = 0, turns = 0;
+        for (int step = 0; step < 256; ++step) {
+            const bool admitted = f.sch.find(ids.back())->state != ReqState::Waiting;
+            const auto* b = f.sch.step();
+            if (!b) break;
+            REQUIRE_EQ(b->phase, RAD_PHASE_PREFILL);
+            const auto& p = f.sch.plan();
+            for (const auto& e : p.e) staged[isolate] += e.ctx_len;
+            if (isolate && admitted && turns < 32) {
+                REQUIRE_EQ(p.e.size(), 1u);
+                const auto& e = p.e.front();
+                CHECK(round.insert(e.seq).second);
+                CHECK_EQ(e.ctx_len + e.n_tokens, (e.ctx_len / 8192 + 1) * 8192);
+                CHECK_EQ(b->n_checkpoints, 1);
+                if (e.n_tokens == 8192) ++full;
+                if (++turns % 16 == 0) {
+                    CHECK_EQ(round.size(), 16u);
+                    round.clear();
+                }
+            }
+            f.commit_plain();
+        }
+        for (auto id : ids) CHECK(f.sch.find(id)->state == ReqState::Finished);
+        if (isolate) CHECK(full >= 16);
+    }
+    CHECK(staged[1] > 0 && staged[1] * 2 < staged[0]);
+}
+
+TEST(hy4_isolation_rotates_past_long_budget_waiters_and_drains_them) {
+    PrefixTestEnv env("RADIANCE_HY4_ISOLATE_PREFILL", true);
+    BudgetSetting threshold("RADIANCE_LONG_THRESHOLD", "32768");
+    for (bool by_slots : {false, true}) {
+        BudgetSetting limit("RADIANCE_LONG_TOKEN_BUDGET", by_slots ? "2000000" : "655376");
+        BudgetSetting reserve("RADIANCE_SHORT_SLOTS", by_slots ? "16" : "4");
+        Hy4StreamFixture f;
+        f.cfg.max_seqs = 32;
+        REQUIRE_OK(f.start());
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 17; ++i) ids.push_back(f.prompt()); // 16 * (40960 + 1)
+        for (int i = 0; i < 16 && f.sch.find(ids[15])->state == ReqState::Waiting; ++i)
+            f.step_commit();
+        REQUIRE(f.sch.find(ids[15])->state == ReqState::Running);
+        std::set<uint64_t> round;
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE(f.sch.step());
+            REQUIRE_EQ(f.sch.plan().e.size(), 1u);
+            const auto& row = f.sch.plan().e.front();
+            CHECK(round.insert(row.seq).second);
+            CHECK_EQ(row.ctx_len + row.n_tokens, (row.ctx_len / 8192 + 1) * 8192);
+            f.commit_plain();
+            CHECK(f.sch.find(ids.back())->state == ReqState::Waiting);
+        }
+        const auto short_id = f.prompt(48);
+        for (int i = 0; i < 8 && f.sch.find(short_id)->state == ReqState::Waiting; ++i)
+            f.step_commit();
+        CHECK(f.sch.find(short_id)->state == ReqState::Finished);
+        CHECK(f.sch.find(ids.back())->state == ReqState::Waiting);
+        for (int i = 0; i < 192 && f.sch.step(); ++i) f.commit_plain();
+        for (auto id : ids) CHECK(f.sch.find(id)->state == ReqState::Finished);
+    }
+}
+
+TEST(hy4_isolation_preserves_admission_of_a_long_that_still_fits) {
+    PrefixTestEnv env("RADIANCE_HY4_ISOLATE_PREFILL", true);
+    BudgetSetting limit("RADIANCE_LONG_TOKEN_BUDGET", "115000");
+    BudgetSetting threshold("RADIANCE_LONG_THRESHOLD", "32768");
+    BudgetSetting reserve("RADIANCE_SHORT_SLOTS", "4");
+    Hy4StreamFixture f;
+    REQUIRE_OK(f.start());
+    const auto a = f.prompt(), b = f.prompt();
+    f.step_commit();
+    REQUIRE(f.sch.find(a)->n_computed && f.sch.find(b)->n_computed);
+    // Throughput can reorder waiters. The first is too dear, the second fits.
+    const auto large = f.prompt(), fits = f.prompt(32768);
+    f.step_commit();
+    CHECK(f.sch.find(fits)->n_computed > 0);
+    CHECK(f.sch.find(large)->state == ReqState::Waiting);
+    for (int i = 0; i < 48 && f.sch.step(); ++i) f.commit_plain();
+    for (auto id : {a, b, large, fits}) CHECK(f.sch.find(id)->state == ReqState::Finished);
+}
+
+TEST(hy4_isolation_keeps_decode_turns_and_accepts_interactive_work) {
+    PrefixTestEnv env("RADIANCE_HY4_ISOLATE_PREFILL", true);
+    for (int interleave : {0, 2}) {
+        Hy4StreamFixture f;
+        f.cfg.prefill_interleave = interleave;
+        REQUIRE_OK(f.start());
+        const auto d = f.prompt(32768, 32);
+        for (int i = 0; i < 8 && f.sch.find(d)->output.empty(); ++i) f.step_commit();
+        REQUIRE(!f.sch.find(d)->output.empty());
+        const auto p = f.prompt();
+        f.step_commit();  // ordinary admission
+        for (int i = 0; i < interleave; ++i) f.step_commit();
+        const auto* b = f.sch.step();
+        REQUIRE(b);
+        CHECK_EQ(b->phase, RAD_PHASE_PREFILL);
+        CHECK_EQ(b->n_tok, 8192);
+        CHECK_EQ(f.sch.plan().e.front().seq, p);
+        CHECK(f.sch.step_next() == nullptr);
+        f.commit_plain();
+        const auto chat = f.prompt(48, 1, 100);
+        for (int i = 0; i < std::max(1, interleave); ++i) {
+            REQUIRE(f.sch.step());
+            REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+            CHECK_EQ(f.sch.plan().e.front().seq, d);
+            f.commit_plain();
+        }
+        const auto before = f.sch.find(p)->n_computed;
+        f.step_commit();
+        CHECK_EQ(f.sch.find(p)->n_computed, before);
+        CHECK(f.sch.find(chat)->state == ReqState::Finished);
+        for (int i = 0; i < 64 && f.sch.step(); ++i) f.commit_plain();
+        for (auto id : {p, d}) CHECK(f.sch.find(id)->state == ReqState::Finished);
+    }
+}
+
+TEST(hy4_isolation_leaves_ineligible_and_blocked_steps_to_the_normal_walk) {
+    for (int mode : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        PrefixTestEnv env("RADIANCE_HY4_ISOLATE_PREFILL", mode != 0);
+        Hy4StreamFixture f;
+        if (mode == 1) f.prog.meta.arch_id = "other";
+        if (mode == 2) f.cfg.kv_streams = false;
+        if (mode == 3) f.cfg.busy_prefill_chunk = 4096;
+        if (mode == 4) f.cfg.prefix_exact = true;
+        REQUIRE_OK(f.start());
+        const auto a = f.prompt(40960, 1, mode == 5 ? 1 : 0);
+        const auto b = f.prompt(mode == 6 ? 16384 : 40960);
+        f.step_commit();
+        REQUIRE(f.sch.find(a)->n_computed && f.sch.find(b)->n_computed);
+        if (mode == 7) {
+            f.step_commit();  // next in rotation is b, which cannot grow
+            f.kv.ensure_fail_id = b;
+            f.kv.ensure_error = RAD_E_FULL;
+        }
+        const auto before = f.sch.find(a)->n_computed;
+        REQUIRE(f.sch.step());
+        if (mode != 7) CHECK_EQ(f.sch.plan().e.size(), 2u);
+        f.commit_plain();
+        CHECK(f.sch.find(a)->n_computed > before);
+    }
+}
+
+TEST(hy4_editable_tail_keeps_the_usable_tip_even_at_an_interval_end) {
+    BudgetSetting env("RADIANCE_HY4_TAIL_MIN", "512");
+    for (bool inside : {false, true}) {
+        Hy4TailFixture f;
+        f.cfg.ckpt_inside_cuts = inside ? 1 : 0;
+        REQUIRE_OK(f.start());
+        REQUIRE_EQ(f.sch.geometry().quantum, 16);
+        REQUIRE_EQ(f.sch.geometry().inside, inside ? 1 : 0);
+        f.sch.set_inside_cuts(f.sch.geometry().inside);
+        BudgetSetting changed("RADIANCE_HY4_TAIL_MIN", "0");
+        auto check = [&](int size, int history, int expected, int start = 0) {
+            auto r = f.request(size, 1);
+            r->history_end = history;
+            int64_t ck = -1;
+            InsideCkpts more;
+            const auto want = f.sch.plan_chunk(start, size, 8192, &ck, 0, r.get(), &more);
+            CHECK_EQ(ck, expected);
+            CHECK_EQ(more.n, 0);
+            CHECK_EQ(want, (inside ? std::min(start + 8192, size) : expected) - start);
+            if (start + want < size) {
+                CHECK_EQ(f.sch.plan_chunk(start + want, size, 8192, &ck, 0, r.get(), &more),
+                         size - start - want);
+                CHECK_EQ(ck, -1);
+                CHECK_EQ(more.n, 0);
+            }
+        };
+        check(528, 0, 512);
+        check(1024, 1019, 1008);
+        check(4096, 0, 4080);
+        check(4096, 3703, 3696);
+        check(8192, 0, 8176);
+        check(8192, 8189, 8176);
+        check(8192, 8192, 8176);
+        check(8201, 0, 8176);
+        check(8201, 8191, 8176);
+        check(32768, 32762, 32752, 24576);
+        check(8192 + 528, 0, 8192 + 512, 8192);
+    }
+}
+
+TEST(hy4_editable_tail_commits_with_shared_head_and_restores_for_a_followup) {
+    BudgetSetting env("RADIANCE_HY4_TAIL_MIN", "512");
+    BudgetSetting heads("RADIANCE_SHARED_HEADS", "1");
+    server::Sink sink;
+    sink.shared_head = 1345;
+    Hy4TailFixture f;
+    REQUIRE_OK(f.start());
+    auto r = f.request(8192, 1);
+    r->sink = &sink;
+    r->history_end = 8187;
+    REQUIRE(f.add(std::move(r)));
+    for (int i = 0; i < 6 && f.sch.step(); ++i) f.commit_plain();
+    REQUIRE_EQ(f.pc.committed.size(), 2u);
+    CHECK_EQ(f.pc.committed[0], 1344);
+    CHECK_EQ(f.pc.committed[1], 8176);
+    Hy4TailFixture hit;
+    REQUIRE_OK(hit.start());
+    hit.seed_pc(8176, 8176, 3);
+    REQUIRE(hit.submit(8241, 1));
+    const auto* batch = hit.step_req();
+    REQUIRE(batch);
+    CHECK_EQ(batch->ctx_lens[0], 8176);
+    CHECK_EQ(hit.sch.plan().e[0].ckpt_restore, 3);
+}
+
+TEST(hy4_editable_tail_excludes_nontext_and_preserves_ordinary_periodic_checkpoints) {
+    BudgetSetting env("RADIANCE_HY4_TAIL_MIN", "512");
+    Hy4TailFixture f;
+    REQUIRE_OK(f.start());
+    for (int mode = 0; mode < 7; ++mode) {
+        const int n = mode == 0 ? 527 : 1024;
+        auto r = f.request(n, 1);
+        if (mode == 1) r->media = std::make_shared<mm::PromptMedia>();
+        if (mode == 2) r->score = true;
+        if (mode == 3) r->embed = true;
+        if (mode == 4) r->output.push_back(1);
+        if (mode == 5) r->history_end = 500;
+        if (mode == 6) r->prompt.push_back(1);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, n, 8192, &ck, 0, r.get()), n);
+        CHECK_EQ(ck, -1);
+    }
+    auto r = f.request(8192 + 200, 1);
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 8392, 8192, &ck, 0, r.get()), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK_EQ(f.sch.plan_chunk(8192, 8392, 8192, &ck, 0, r.get()), 200);
+    CHECK_EQ(ck, -1);
+}
+
+TEST(hy4_editable_tail_is_opt_in_only_for_nearest_resume_and_validated_once) {
+    for (int mode = 0; mode < 9; ++mode) {
+        BudgetSetting env("RADIANCE_HY4_TAIL_MIN", mode == 0 ? "0" : "512");
+        Hy4TailFixture f;
+        if (mode == 1) unsetenv("RADIANCE_HY4_TAIL_MIN");
+        if (mode == 2) f.cfg.prefix_exact = true;
+        if (mode == 3) f.cfg.prefix_cache = false;
+        if (mode == 4) f.cfg.prefill_tail_snapshot = false;
+        if (mode == 5) f.cfg.prefill_tail_64 = true;
+        if (mode == 6) f.prog.meta.arch_id = "other";
+        if (mode == 7) f.cfg.prefill_span = 2;
+        if (mode == 8) f.cfg.checkpoint_slots = 0;
+        REQUIRE_OK(f.start());
+        auto r = f.request(1024, 1);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, 1024, 8192, &ck, 0, r.get()), 1024);
+        CHECK_EQ(ck, -1);
+    }
+    for (const char* value : {"-1", "8192", "10000", "12a", "99999999999999999999"}) {
+        BudgetSetting env("RADIANCE_HY4_TAIL_MIN", value);
+        Hy4TailFixture f;
+        CHECK_EQ(f.start(), RAD_E_INVAL);
+    }
 }
 
 TEST(nemo_tail_min_mtp2_snapshots_short_tool_turns_and_preserves_old_tails) {

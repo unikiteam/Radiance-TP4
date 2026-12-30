@@ -1,0 +1,49 @@
+server:
+  host: 127.0.0.1
+  port: 11437
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 31744
+  host-mib: 225280
+models:
+  uniki-large:
+    preload: true
+    override-chat-template: /taibles.jinja
+    max-queued-requests: 1024
+    model: /models/hy41-flash-iqr-4.66bpw-v1.rad
+    tp: 4
+    tp-wire: exact
+    placement: expert_tiered
+    host-pool-mib: 24576
+    place-shadow-slots: 4
+    vision-tower-placement: ram
+    ngram-placement: ram
+    kv-cache-dtype: i8
+    prefix-cache-mib: 32768
+    kv-streaming: 393216
+    kv-host-tokens: 4456448
+    prefix-resume: nearest
+    prefill-span: 1
+    draft-short-from: 4
+    max-model-len: 262144
+    max-num-seqs: 32
+    max-num-batched-tokens: 8192
+    prefill-staging: "off"
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-suffix: "on"
+    checkpoint-interval: 8192
+    checkpoint-policy: geometric-backoff
+    expert-fast-adapt: true
+    place-turnover-floor: 4
+    prefill-interleave: "auto:0.03"
+    prefill-tail-64: true
+    checkpoint-slots: 192
+    checkpoint-protect-queued: true
+    reasoning-effort-map:
+      low: high
+      medium: high
+      xhigh: high
+      max: high

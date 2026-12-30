@@ -457,7 +457,7 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
     int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
-    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    uint32_t block_size, uint32_t blocks, uint32_t slots, KvRowI8 g, int mirror_rank) {
     const uint32_t t = blockIdx.x;
     const int32_t s = slot[t];
     if (s < 0) return;
@@ -465,9 +465,29 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_
     if (blk >= blocks) return;
     const size_t brow = (size_t)block_size * g.row_bytes;
     const size_t o = (size_t)off * g.row_bytes;
-    kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
-    const int32_t sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+    // Hy4.1 replicates the whole latent row on every rank. Rank 0 alone
+    // publishes it, then every rank keeps its local resident slot up to date.
+    if (mirror_rank <= 0) {
+        kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
+        if (mirror_rank == 0) __threadfence_system();
+    }
+    int32_t sl;
+    if (slot_block) {
+        // Other token rows in this page may concurrently claim its identity
+        // slot. Read the map atomically and issue at most one claim per row.
+        // The resolver reads the data only after the store kernel completes.
+        __shared__ int32_t row_slot;
+        if (threadIdx.x == 0) {
+            const int32_t rs = __hip_atomic_load(res + blk, __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_AGENT);
+            row_slot = gen_kv_stream_claim(res, slot_block, blk, slots, rs,
                                            gen_kv_stream_first(slot, t, s, off));
+        }
+        __syncthreads();
+        sl = row_slot;
+    } else {
+        sl = res[blk];
+    }
     if (sl >= 0 && (uint32_t)sl < slots)
         kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
 }
@@ -920,7 +940,7 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
     const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
     const long long mirror_rank = gen_geti_or(a, "mirror_rank", -1);
     if (mirror_rank < -1 || mirror_rank > 3 ||
-        (mirror_rank >= 0 && (a->world_size != 4 || a->rank != mirror_rank || rope_dim != 0)))
+        (mirror_rank >= 0 && (a->world_size != 4 || a->rank != mirror_rank)))
         return GEN_NO(RAD_E_INVAL);
     if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
     if (rope_dim > 0) {
@@ -930,6 +950,8 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
         KvRowI8 o{};
         const int grc = kv_row_i8_geom(a, g, &o);
         if (grc != RAD_OK) return grc;
+        if (mirror_rank >= 0 && (o.L != 512 || o.R != 64 || g.block_size != 4))
+            return GEN_NO(RAD_E_SHAPE);
         const RadTensor* res  = gen_opt(a, 4);
         const RadTensor* host = gen_opt(a, 5);
         const RadTensor* sb   = gen_opt(a, 6);
@@ -951,7 +973,7 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
                         (uint8_t*)gen_addr(g.kv), (int32_t*)gen_addr(res),
                         (uint8_t*)gen_addr(host), (int32_t*)(sb ? gen_addr(sb) : 0),
                         (uint32_t)g.block_size, (uint32_t)blocks,
-                        (uint32_t)slots, o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+                        (uint32_t)slots, o, (int)mirror_rank) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
     }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);

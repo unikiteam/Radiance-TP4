@@ -49,6 +49,18 @@ inline bool ix_row_shard_enabled() {
 }
 inline int64_t ix_shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
 
+/* Multi-sequence shards and bounded score tiles rebase the query bounds on the device.
+ * Only the FP8 scorer reads those bounds after the rebasing op has finished. In particular
+ * the chained BF16 idx_score can look up the sequence *before* its acquire. Keep that
+ * path, INT8 and full debug taps on the original geometry. */
+inline int64_t ix_score_tile() {
+    const char* e = std::getenv("RADIANCE_HY4_SCORE_TILE");
+    if (!e || !*e) return 0;
+    char* end = nullptr;
+    const auto n = std::strtoll(e, &end, 10);
+    return *end || n < 0 || n > INT32_MAX || n % 256 ? -1 : n;
+}
+
 /* The planes every sparse layer's indexer shares. */
 struct IndexWire {
     rad_buf tk = 0;       /* [T, D] token keys */
@@ -60,7 +72,10 @@ struct IndexWire {
     rad_buf iqr = 0;      /* [T, Hi * R] */
     rad_buf iq = 0;       /* [T, Hi, D] the rotated query */
     rad_buf iw = 0;       /* [T, Hi] head weights */
-    rad_buf score = 0;    /* [T, blocks] f32 */
+    rad_buf score = 0;    /* [score_rows, blocks] f32, reused after each selection */
+    rad_buf row_iota = 0, cu_part = 0; /* [T], [seqs + 1] rebased sequence boundaries */
+    int64_t score_rows = 0;
+    bool batch_shard = false;
     rad_buf sel = 0;      /* [pad_T, group_topk] i32 page table a row */
     rad_buf nsel = 0;     /* [pad_T] i32 */
     rad_buf len = 0;      /* [pad_T] i32 */
@@ -83,6 +98,23 @@ struct IndexWire {
         const int64_t T = g.max_tok, D = s.ix_dim, R = s.sparse.qk_rope, Hi = s.ix_heads;
         const bool row_shard = s.world == 4 && !taps_on() && T >= kIxRowShardMin &&
                                ix_row_shard_enabled() && rad_op_declared(b, "all_gather");
+        const char* split = std::getenv("RADIANCE_HY4_BATCH_SHARD");
+        const int64_t tile = ix_score_tile();
+        if (tile < 0) {
+            std::fprintf(stderr, "hyv4flash: RADIANCE_HY4_SCORE_TILE must be zero or a "
+                                 "positive multiple of 256 rows\n");
+            return RAD_E_INVAL;
+        }
+        const bool can_slice = s.ix_fp8 && !s.ix_i8 && !taps_on() &&
+                               (g.max_seqs == 1 || (rad_op_declared(b, "iota") &&
+                                                    rad_op_declared(b, "sub_i32")));
+        batch_shard = can_slice && row_shard && split && !std::strcmp(split, "1");
+        score_rows = can_slice && tile ? std::min(tile, T) : T;
+        if (g.max_seqs > 1 && (batch_shard || (can_slice && tile))) {
+            row_iota = decl_b(b, nm.f("ix.row_iota"), RAD_I32, { T });
+            cu_part = decl_b(b, nm.f("ix.cu_part"), RAD_I32, { g.max_seqs + 1 });
+            if (!row_iota || !cu_part) return RAD_E_INVAL;
+        }
         shard_part = row_shard ? ix_shard_run_rows(T) : 0;
         const int64_t pad_T = row_shard ? 4 * shard_part : T;
         work = (T + s.ix_pool - 1) / s.ix_pool + g.max_seqs;
@@ -100,7 +132,7 @@ struct IndexWire {
         iqr = decl_b(b, nm.f("ix.query_rope"), RAD_BF16, { T, Hi * R });
         iq = decl_b(b, nm.f("ix.query"), RAD_BF16, { T, Hi, D });
         iw = decl_b(b, nm.f("ix.head_weights"), RAD_BF16, { T, Hi });
-        score = decl_b(b, nm.f("ix.score"), RAD_F32, { T, blocks });
+        score = decl_b(b, nm.f("ix.score"), RAD_F32, { score_rows, blocks });
         sel = decl_b(b, nm.f("ix.selected"), RAD_I32, { pad_T, s.ix_group_topk });
         nsel = decl_b(b, nm.f("ix.nsel"), RAD_I32, { pad_T });
         len = decl_b(b, nm.f("ix.length"), RAD_I32, { pad_T });
@@ -153,6 +185,7 @@ struct Indexer {
      * across all M, all T - S (including > max_spec), and all 3 precisions (bf16, fp8, int8). */
     rad_op op_norm_front = 0;
     rad_op op_q_rope = 0, op_qn_copy = 0, op_qr_copy = 0, op_score = 0, op_select = 0;
+    rad_op op_row_iota = 0, op_cu_sub = 0;
     rad_op op_gather_sel = 0, op_gather_nsel = 0, op_gather_len = 0;
     rad_op op_copy_sel = 0, op_copy_nsel = 0, op_rpos_copy = 0;
     rad_op op_q_rows = 0, op_q_quant = 0, op_gate_f32 = 0;   /* RADIANCE_HY4_INDEXER=int8 */
@@ -347,8 +380,15 @@ struct Indexer {
                              { RAD_RANGE("M", 1, T), RAD_INT("n", Hi), RAD_STR("from", "bf16"),
                                RAD_STR("to", "f32") },
                              {}, { w.iw }, { w.iwf });
+            if (w.row_iota) {
+                op_row_iota = mk(b, "iota", { RAD_RANGE("M", 1, T), RAD_INT("start", 0),
+                                              RAD_INT("step", 1) }, {}, {}, { w.row_iota });
+                op_cu_sub = mk(b, "sub_i32", { RAD_RANGE("M", 1, g.max_seqs + 1) },
+                               {}, { w.row_iota }, { w.cu_part });
+                HY4_NEED(op_row_iota && op_cu_sub, "iota / sub_i32 (index row slices)");
+            }
             op_score = mk(b, "dsa_score",
-                          { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("heads", Hi),
+                          { RAD_RANGE("M", 1, w.score_rows), RAD_INT("n", D), RAD_INT("heads", Hi),
                             RAD_INT("blocks", w.blocks), RAD_INT("seqs", g.max_seqs),
                             RAD_STR("dtype", s.ix_i8 ? "int8" : "fp8_e4m3") },
                           {}, { w.qcodes, w.qscale, w.iwf, w.nc }, { w.score });
@@ -364,11 +404,19 @@ struct Indexer {
             HY4_NEED(op_score, "idx_score");
         }
         op_select = mk(b, "qsa_select",
-                       { RAD_RANGE("M", 1, T), RAD_INT("blocks", w.blocks),
+                       { RAD_RANGE("M", 1, w.score_rows), RAD_INT("blocks", w.blocks),
                          RAD_INT("topk", s.ix_group_topk - 1), RAD_INT("ratio", r),
                          RAD_INT("seqs", g.max_seqs), RAD_INT("signed", 1) },
                        {}, { w.score, w.nc }, { w.sel, w.nsel, w.len });
         HY4_NEED(op_select, "qsa_select");
+        if (w.cu_part) {
+            RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(w.cu_part)));
+            RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(w.cu_part, w.row_iota)));
+        }
+        /* Later tiles still need the query planes after the first selector has written
+         * its outputs. Keep them live through the selector so no output aliases them. */
+        if (w.score_rows < T)
+            RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(w.qcodes, w.qscale, w.iwf)));
         if (w.shard_part > 0 && w.sel_part && w.nsel_part && w.len_part && !taps_on()) {
             const int64_t G = s.ix_group_topk;
             /* all_gather moves raw 32-bit words; f32 matches i32 element width and cArGather4. */
@@ -544,114 +592,117 @@ struct Indexer {
         }
         const int64_t M = rows.n;
         const RadOperand qcu = praw(queries->cu_seqlens, RAD_I32, S + 1);
-        const RadOperand qpos = praw(queries->positions, RAD_I32, M);
-        const int64_t G = s.ix_group_topk;
-        /* w.nsel is read by kv_resolve when the latent cache streams (ab->stream), by
-         * op_copy_nsel when sel_out targets a DFly snapshot window, and by dfly.snap_step on
-         * non-direct multi-span steps (rows.ids != nullptr). Skip the gather otherwise. */
-        const bool need_nsel = (ab && ab->stream) || sel_out || rows.ids;
-        const bool row_shard = op_gather_sel && op_gather_nsel && op_gather_len &&
-                               !taps_on() && !rows.ids && S == 1 && M >= kIxRowShardMin &&
-                               p.live > G - 1 && (!sel_out || (op_copy_sel && op_copy_nsel)) &&
-                               (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy));
-        if (row_shard) {
-            const int64_t Hi = s.ix_heads;
-            const int64_t Rp = ix_shard_run_rows(M);
-            const int64_t r0 = (int64_t)s.rank * Rp;
-            const int64_t rn = std::min(Rp, M - r0);
-            /* Shard query projections, rotary, assembly, and head weights to this rank's rows
-             * [r0, r0 + rn), writing at row 0 of w.iqn/w.iqr/w.iq/w.iw. */
-            query_nope.step(c, act(qa), w.iqn, M, r0, rn, 0);
-            query_rope.step(c, act(qa), w.iqr, M, r0, rn, 0);
-            RadOperand rpos_r = praw(queries->positions + r0, RAD_I32, rn);
-            if (s.mrope && queries->rope_pos) {
-                for (int64_t j = 0; j < 3; ++j)
-                    RAD_ISSUE_N(c, op_rpos_copy, rn,
-                                praw(queries->rope_pos + j * queries->n_tok + r0, RAD_I32, rn),
-                                brow_slice(w.rpos_part, j * rn, rn, 1));
-                rpos_r = praw2(static_cast<const int32_t*>(rad_buf_ptr(c, w.rpos_part)),
-                               RAD_I32, 3, rn);
-            }
-            RAD_ISSUE_N(c, op_q_rope, rn, brows(w.iqr, rn), rpos_r);
-            RadOperand qn = brows(w.iq, rn), qr = qn;
-            qn.cols = D - R;
-            qr.offset = D - R;
-            qr.cols = R;
-            RAD_ISSUE_N(c, op_qn_copy, rn, brows(w.iqn, rn), qn);
-            RAD_ISSUE_N(c, op_qr_copy, rn, brows(w.iqr, rn), qr);
+        const int64_t G = s.ix_group_topk, Hi = s.ix_heads;
+        /* Keep the short decode latency path. At >=64K tokens, even a small verify step
+         * can read many distinct indices, so split it when each rank has useful work. */
+        const bool multi = w.batch_shard && S > 1 && op_cu_sub && op_row_iota;
+        const bool long_decode = multi && batch->phase == RAD_PHASE_DECODE && M >= 16 &&
+                                 p.live * s.ix_pool >= 65536;
+        const bool shard = op_gather_sel && op_gather_nsel && op_gather_len &&
+                           !taps_on() && !rows.ids && (S == 1 || multi) &&
+                           (M >= kIxRowShardMin || long_decode) && p.live > G - 1 &&
+                           (!sel_out || (op_copy_sel && op_copy_nsel)) &&
+                           (!s.mrope || !queries->rope_pos || (w.rpos_part && op_rpos_copy));
+        const int64_t run = shard ? ix_shard_run_rows(M) : M;
+        /* An all-padding rank repeats a valid slice to participate in the same gathers.
+         * The consumers and snapshot copies use just the first M rows of the result. */
+        const int64_t first = shard ? (int64_t)s.rank * run : 0;
+        const int64_t r0 = first < M ? first : M - run;
+        const int64_t rn = std::min(run, M - r0);
+        query_nope.step(c, act(qa), w.iqn, M, r0, rn, 0);
+        query_rope.step(c, act(qa), w.iqr, M, r0, rn, 0);
+        RadOperand rpos = shard ? praw(queries->positions + r0, RAD_I32, rn)
+                                : rope_pos_of(s, queries, M);
+        if (shard && s.mrope && queries->rope_pos) {
+            for (int64_t j = 0; j < 3; ++j)
+                RAD_ISSUE_N(c, op_rpos_copy, rn,
+                            praw(queries->rope_pos + j * queries->n_tok + r0, RAD_I32, rn),
+                            brow_slice(w.rpos_part, j * rn, rn, 1));
+            rpos = praw2(static_cast<const int32_t*>(rad_buf_ptr(c, w.rpos_part)), RAD_I32, 3, rn);
+        }
+        RAD_ISSUE_N(c, op_q_rope, rn, brows(w.iqr, rn), rpos);
+        RadOperand qn = brows(w.iq, rn), qr = qn;
+        qn.cols = D - R;
+        qr.offset = D - R;
+        qr.cols = R;
+        RAD_ISSUE_N(c, op_qn_copy, rn, brows(w.iqn, rn), qn);
+        RAD_ISSUE_N(c, op_qr_copy, rn, brows(w.iqr, rn), qr);
+        if (shard)
             head.step(c, act(xa), w.iw, T, r0, rn, 0);
-            const RadOperand score_r = bcol_at(w.score, 0, w.blocks, 0, p.live, rn);
-            if (s.ix_fp8) {
-                RAD_ISSUE_N(c, op_q_rows, rn * Hi, brows(w.iq, rn), brows(w.iqf, rn * Hi));
-                RAD_ISSUE_N(c, op_q_quant, rn * Hi, brows(w.iqf, rn * Hi),
-                            brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi));
-                RAD_ISSUE_N(c, op_gate_f32, rn, brows(w.iw, rn), brows(w.iwf, rn));
-                RAD_ISSUE_N(c, op_score, rn, brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi),
-                            brows(w.iwf, rn), kv_cache(index, layer), RAD_NONE,
-                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
-                            brows(w.nc, S), score_r, RAD_NONE);
-            } else {
-                RAD_ISSUE_N(c, op_score, rn, brows(w.iq, rn), brows(w.iw, rn),
-                            kv_cache(index, layer),
-                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
-                            brows(w.nc, S), score_r);
+        else
+            rows.spans([&](int64_t src, int64_t dst, int64_t count) {
+                head.step(c, act(xa), w.iw, T, src, count, dst);
+            });
+        if (s.ix_fp8) {
+            RAD_ISSUE_N(c, op_q_rows, rn * Hi, brows(w.iq, rn), brows(w.iqf, rn * Hi));
+            RAD_ISSUE_N(c, op_q_quant, rn * Hi, brows(w.iqf, rn * Hi),
+                        brows(w.qcodes, rn * Hi), brows(w.qscale, rn * Hi));
+            RAD_ISSUE_N(c, op_gate_f32, rn, brows(w.iw, rn), brows(w.iwf, rn));
+        }
+        /* The compact tail has its own bounds and positions. Both scorer and selector
+         * consume local rows, but keys and latent pages stay in the original sequence
+         * order. Subtract the absolute start of each tile from every query boundary,
+         * preserving empty spans and allowing negative entries before the tile. */
+        const bool direct = !shard && sel_out;
+        const rad_buf ids = shard ? w.sel_part : direct ? sel_out->sel : w.sel;
+        const rad_buf counts = shard ? w.nsel_part : direct ? sel_out->nsel : w.nsel;
+        const rad_buf lens = shard ? w.len_part : w.len;
+        const int64_t base = direct ? sel_out->first : 0;
+        if (S > 1 && (r0 || rn > w.score_rows))
+            RAD_ISSUE_N(c, op_row_iota, r0 + rn, brows(w.row_iota, r0 + rn));
+        for (int64_t i = 0; i < rn; i += w.score_rows) {
+            const int64_t n = std::min(w.score_rows, rn - i);
+            RadOperand bounds = qcu;
+            if (S > 1 && r0 + i) {
+                bounds = brows(w.cu_part, S + 1);
+                RAD_ISSUE_N(c, op_cu_sub, S + 1, qcu, brow_slice(w.row_iota, r0 + i, 1, 1),
+                            bounds);
             }
-            RAD_ISSUE_N(c, op_select, rn, score_r,
+            /* qsa_select reads (pos + 1) / ratio closed pages plus the partial page
+             * when one exists. Bound a prefill tile by its last visible page, including
+             * earlier sequences when a tile straddles a boundary. Never derive a decode
+             * graph launch shape from the contents of the position buffer. */
+            int64_t cols = p.live;
+            if (w.score_rows < g.max_tok && batch->phase != RAD_PHASE_DECODE &&
+                queries->positions_h) {
+                const int32_t* positions = queries->positions_h + r0 + i;
+                const int64_t last = *std::max_element(positions, positions + n);
+                if (last >= 0) cols = std::min(cols, last / s.ix_pool + 1);
+            }
+            const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, cols, n);
+            if (s.ix_fp8) {
+                RAD_ISSUE_N(c, op_score, n, brow_slice(w.qcodes, i * Hi, n * Hi, D),
+                            brow_slice(w.qscale, i * Hi, n * Hi, 1), brow_slice(w.iwf, i, n, Hi),
+                            kv_cache(index, layer), RAD_NONE,
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), bounds,
+                            brows(w.nc, S), score, RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, op_score, n, brows(w.iq, n), brows(w.iw, n), kv_cache(index, layer),
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), bounds,
+                            brows(w.nc, S), score);
+            }
+            RAD_ISSUE_N(c, op_select, n, score,
                         praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch),
-                        brows(w.nc, S), praw(queries->positions + r0, RAD_I32, rn), qcu,
-                        brows(w.sel_part, rn), brows(w.nsel_part, rn), brows(w.len_part, rn));
-            RAD_ISSUE_N(c, op_gather_sel, Rp * G, brows(w.sel_part, Rp), brows(w.sel, 4 * Rp));
-            if (need_nsel)
-                RAD_ISSUE_N(c, op_gather_nsel, Rp, brows(w.nsel_part, Rp), brows(w.nsel, 4 * Rp));
-            RAD_ISSUE_N(c, op_gather_len, Rp, brows(w.len_part, Rp), brows(w.len, 4 * Rp));
+                        brows(w.nc, S), praw(queries->positions + r0 + i, RAD_I32, n), bounds,
+                        brow_slice(ids, base + i, n, G), brow_slice(counts, base + i, n, 1),
+                        brow_slice(lens, i, n, 1));
+        }
+        if (shard) {
+            RAD_ISSUE_N(c, op_gather_sel, run * G, brows(w.sel_part, run), brows(w.sel, 4 * run));
+            /* kv_resolve and the DFly snapshot both need the matching selection counts. */
+            if (ab->stream || sel_out)
+                RAD_ISSUE_N(c, op_gather_nsel, run, brows(w.nsel_part, run), brows(w.nsel, 4 * run));
+            RAD_ISSUE_N(c, op_gather_len, run, brows(w.len_part, run), brows(w.len, 4 * run));
             if (sel_out) {
                 RAD_ISSUE_N(c, op_copy_sel, M, brows(w.sel, M),
                             brow_slice(sel_out->sel, sel_out->first, M, G));
                 RAD_ISSUE_N(c, op_copy_nsel, M, brows(w.nsel, M),
                             brow_slice(sel_out->nsel, sel_out->first, M, 1));
             }
-            return true;
         }
-        query_nope.step(c, act(qa), w.iqn, M);
-        query_rope.step(c, act(qa), w.iqr, M);
-        RAD_ISSUE_N(c, op_q_rope, M, brows(w.iqr, M), rope_pos_of(s, queries, M));
-        RadOperand qn = brows(w.iq, M), qr = qn;
-        qn.cols = D - R;
-        qr.offset = D - R;
-        qr.cols = R;
-        RAD_ISSUE_N(c, op_qn_copy, M, brows(w.iqn, M), qn);
-        RAD_ISSUE_N(c, op_qr_copy, M, brows(w.iqr, M), qr);
-        rows.spans([&](int64_t src, int64_t dst, int64_t count) {
-            head.step(c, act(xa), w.iw, T, src, count, dst);
-        });
-        const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, p.live, M);
-        if (s.ix_fp8) {
-            const int64_t Hi = s.ix_heads;
-            RAD_ISSUE_N(c, op_q_rows, M * Hi, brows(w.iq, M), brows(w.iqf, M * Hi));
-            RAD_ISSUE_N(c, op_q_quant, M * Hi, brows(w.iqf, M * Hi), brows(w.qcodes, M * Hi),
-                        brows(w.qscale, M * Hi));
-            RAD_ISSUE_N(c, op_gate_f32, M, brows(w.iw, M), brows(w.iwf, M));
-            /* The packed cache in place of `k` and its scales (dsa_score's packed form). */
-            RAD_ISSUE_N(c, op_score, M, brows(w.qcodes, M * Hi), brows(w.qscale, M * Hi),
-                        brows(w.iwf, M), kv_cache(index, layer), RAD_NONE,
-                        praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
-                        brows(w.nc, S), score, RAD_NONE);
-        } else {
-            RAD_ISSUE_N(c, op_score, M, brows(w.iq, M), brows(w.iw, M), kv_cache(index, layer),
-                        praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), qcu,
-                        brows(w.nc, S), score);
-        }
-        /* on a snapshot layer of a single-span step of a group that does not stream the
-         * selection is written straight into the layer's snapshot window (the attention reads it
-         * from there); the wire keeps `len`, which both paths write the same way. */
-        const RadOperand o_sel = sel_out ? brow_slice(sel_out->sel, sel_out->first, M, s.ix_group_topk)
-                                         : brows(w.sel, M);
-        const RadOperand o_nsel = sel_out ? brow_slice(sel_out->nsel, sel_out->first, M, 1)
-                                          : brows(w.nsel, M);
-        RAD_ISSUE_N(c, op_select, M, score,
-                    praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch), brows(w.nc, S), qpos,
-                    qcu, o_sel, o_nsel, brows(w.len, M));
         if (op_tap_select) {
+            const RadOperand qpos = praw(queries->positions, RAD_I32, M);
+            const RadOperand score = bcol_at(w.score, 0, w.blocks, 0, p.live, M);
             /* The identity table is refilled each step; the select over it writes `len` again
              * with the same values (the lengths do not depend on the table). */
             RAD_ISSUE_N(c, op_tap_ident, S * w.blocks, bcol_at(w.ident, 0, w.blocks, 0, w.blocks, S));

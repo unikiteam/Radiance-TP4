@@ -14,8 +14,9 @@
 // ihc_pre: one workgroup of 512 threads a token row, the order r4d_ihc.h states (16-byte pieces of
 // the flattened row, rows + 1 f32 sums a thread, r4d_xor_sum over the lanes, the 16 waves in order).
 // It replaced a kernel whose 256 threads strided single columns with 2-byte loads, 18.7 us
-// a row at n = 3072; that changed the sums' order once, inside the bound below. One thread forms r,
-// the gates and `post`; every thread then forms x for its 8-column groups. libref sums in ascending
+// a row at n = 3072; that changed the sums' order once, inside the bound below. One thread (or the
+// first wave for opt-in HC4) forms the gates and `post`; every thread then forms x for its
+// 8-column groups. libref sums in ascending
 // order (the sum of squares in double), so the kernel agrees with it to rounding and not in bytes:
 // relative 1e-5 on c, x within one bf16 ulp except where a sum straddles a rounding boundary, post
 // within 2e-4. The order does not depend on M, the pitch or alignment (the scalar-load form for odd
@@ -41,7 +42,7 @@ __device__ __forceinline__ float ihc_sigmoid(float x) { return r4d_ihc::sigmoid(
 
 // VEC: n % 8 == 0, h, x and fn rows 16-byte aligned with whole-word pitches (16-byte loads of h
 // and x, float4 loads of fn). Otherwise the same pieces through scalar loads.
-template <int HC, bool POST, bool VEC>
+template <int HC, bool POST, bool VEC, bool WAVE>
 __device__ __forceinline__ void ihc_pre_body(
     const uint16_t* __restrict__ h, const float* __restrict__ fn, const float* __restrict__ scale,
     const float* __restrict__ base, uint16_t* __restrict__ x, float* __restrict__ post,
@@ -71,8 +72,8 @@ __device__ __forceinline__ void ihc_pre_body(
             acc_piece<R, false>(acc, f, cnt, fn, fp, c0);
         }
     }
-    finish<HC, POST>(acc, part, gate, scale, base, POST ? post + row * pp : nullptr, width, eps,
-                     heps, pmag);
+    finish<HC, POST, WAVE>(acc, part, gate, scale, base, POST ? post + row * pp : nullptr,
+                           width, eps, heps, pmag);
     uint16_t* __restrict__ xr = x + row * xp;
     if (VEC) {
         collapse8<HC>(hr, gate, n, [&](uint32_t q, uint4 w) { *(uint4*)(xr + 8u * q) = w; });
@@ -94,11 +95,11 @@ __device__ __forceinline__ void ihc_pre_body(
 // CH `r4dchain`: the chained form (r4d_chain.h); every block reaches the done. Scale and base are
 // read through scalar loads, so the wait is the full one. Rows at or past M are the ones the launch
 // adds to step off the full-card cliff (r4d_cliff_rows: 16 waves a row lands every 128th M on it).
-template <int HC, bool POST, bool VEC, class CH>
+template <int HC, bool POST, bool VEC, class CH, bool WAVE = false>
 __global__ __launch_bounds__(kThreads) void ihc_pre_kernel(R4D_IHC_PRE_PARAMS) {
     if (CH::on) r4d_chain_wait();
     if (blockIdx.x < M)
-        ihc_pre_body<HC, POST, VEC>(h, fn, scale, base, x, post, n, eps, heps, pmag, hp, fp, xp, pp);
+        ihc_pre_body<HC, POST, VEC, WAVE>(h, fn, scale, base, x, post, n, eps, heps, pmag, hp, fp, xp, pp);
     if (CH::on) r4d_chain_done();
 }
 
@@ -107,7 +108,7 @@ __global__ __launch_bounds__(kThreads) void ihc_pre_kernel(R4D_IHC_PRE_PARAMS) {
 // ihc_post_bf16, ihc_pre_bf16 and rmsnorm_bf16 in sequence. ADD: the row is bf16(a + b), stored
 // back into `a` as add_bf16 stores it. TAIL 0 stops behind the write (an Engram in front of the
 // next layer writes h between). LDS: n bf16 (the row, then x) + about 0.9 KiB; no scratch.
-template <int HC, bool POST, bool TAIL, bool ADD>
+template <int HC, bool POST, bool TAIL, bool ADD, bool WAVE>
 __device__ __forceinline__ void ihc_junction_body(
     uint16_t* __restrict__ a, const uint16_t* __restrict__ b, JuncRow r, uint64_t ap, uint64_t bp,
     uint64_t pp, uint64_t hp, uint64_t xnp, uint64_t yp, uint64_t xp) {
@@ -136,15 +137,16 @@ __device__ __forceinline__ void ihc_junction_body(
     if (r.cq) { r.cq += row * r.cqp; r.cs += row * r.csp; }
     if (r.yr) r.yr += row * yp;
     if (r.xr) r.xr += row * xp;
-    junction_row<HC, POST, TAIL>(L, ybuf, r);
+    junction_row<HC, POST, TAIL, WAVE>(L, ybuf, r);
 }
 
-template <int HC, bool POST, bool TAIL, bool ADD, class CH>
+template <int HC, bool POST, bool TAIL, bool ADD, class CH, bool WAVE = false>
 __global__ __launch_bounds__(kThreads) void ihc_junction_kernel(
     uint16_t* __restrict__ a, const uint16_t* __restrict__ b, JuncRow r, uint64_t ap, uint64_t bp,
     uint64_t pp, uint64_t hp, uint64_t xnp, uint64_t yp, uint64_t xp, uint32_t M) {
     if (CH::on) r4d_chain_wait();
-    if (blockIdx.x < M) ihc_junction_body<HC, POST, TAIL, ADD>(a, b, r, ap, bp, pp, hp, xnp, yp, xp);
+    if (blockIdx.x < M)
+        ihc_junction_body<HC, POST, TAIL, ADD, WAVE>(a, b, r, ap, bp, pp, hp, xnp, yp, xp);
     if (CH::on) r4d_chain_done();
 }
 // h[j][i] = bf16(post[j] * y[i] + h[j][i]). The product is its own f32 rounding, as libref's.
@@ -295,7 +297,9 @@ extern "C" int r4d_rad_ihc_pre(const RadArgs* a, RadStream s) {
     const bool ch = vec && r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t grid = r4d_cliff_rows((uint32_t)M, 1, kWaves);
 #define R4D_IHC_K(HC_, POST_, VEC_, CH_)                                                           \
-    R4D_EMIT(s, (ihc_pre_kernel<HC_, POST_, VEC_, CH_>), dim3(grid), dim3(kThreads), 0,            \
+    R4D_EMIT(s, (HC_ == 4 && gate_wave_enabled()                                                   \
+                    ? ihc_pre_kernel<HC_, POST_, VEC_, CH_, HC_ == 4>                              \
+                    : ihc_pre_kernel<HC_, POST_, VEC_, CH_>), dim3(grid), dim3(kThreads), 0,        \
              (const uint16_t*)h->data, (const float*)fn->data, (const float*)sc->data,            \
              (const float*)bs->data, (uint16_t*)x->data, (float*)(has_post ? post->data : nullptr), \
              (uint32_t)n, eps, heps, pmag, (uint64_t)hp, (uint64_t)fn->stride[0], (uint64_t)xp,   \
@@ -489,7 +493,9 @@ extern "C" int r4d_rad_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
     const uint32_t lds = j.r.n * 2u;
     const uint32_t grid = r4d_cliff_rows((uint32_t)j.M, 1, kWaves);   /* see ihc_pre_kernel */
 #define R4D_IJ_K(HC_, PO_, TA_, AD_, CH_)                                                          \
-    R4D_EMIT(s, (ihc_junction_kernel<HC_, PO_, TA_, AD_, CH_>), dim3(grid),                       \
+    R4D_EMIT(s, (HC_ == 4 && TA_ && gate_wave_enabled()                                             \
+                    ? ihc_junction_kernel<HC_, PO_, TA_, AD_, CH_, HC_ == 4 && TA_>                \
+                    : ihc_junction_kernel<HC_, PO_, TA_, AD_, CH_>), dim3(grid),                   \
              dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.ap, (uint64_t)j.bp, (uint64_t)j.pp,  \
              (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp, (uint32_t)j.M)
 #define R4D_IJ_C(HC_, PO_, TA_, AD_)                                                               \

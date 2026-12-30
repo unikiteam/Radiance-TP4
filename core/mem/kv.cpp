@@ -247,6 +247,8 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
             p.bytes_per_state = 0;
         }
         p.replicated = g.replicated && p.paged() && !g.zero;
+        p.archive_mirror = cfg.hy_stream_prefix && p.replicated && p.kind == RAD_KV_FULL &&
+                           p.name == "kv_latent_sparse";
         p.head_off = g.head_off;
         p.n_head_all = g.n_head_all;
         plans_.push_back(std::move(p));

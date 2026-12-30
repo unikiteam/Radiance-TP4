@@ -256,6 +256,7 @@ private:
         /* rad_kv_group_replicated: staged at the front of the entry and in the slot's replicated
          * window; a follower gathers it only to verify, and scatters it on every restore. */
         bool     replicated = false;
+        bool     mirror = false;  /* CPU transfer only, never gather from ring slots */
         Resolved gather, scatter;
     };
 
@@ -284,7 +285,7 @@ private:
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
      * one as the leader or to verify. */
     bool gathers(const GroupInfo& gi) const {
-        return !gi.zero && (!gi.replicated || leader_ || verify_rep_);
+        return !gi.zero && !gi.mirror && (!gi.replicated || leader_ || verify_rep_);
     }
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
@@ -309,6 +310,13 @@ private:
     int64_t   slot_off_ = 0;
     int64_t   slot_bytes_ = 0;   /* the whole shared slot */
     int64_t   rep_bytes_ = 0;
+    /* In a combined idle slot, the replicated GPU data is followed by one
+     * shared CPU mirror block. Only the former crosses PCIe. */
+    int64_t   mirror_bytes_ = 0;
+    size_t    mirror_index_ = 0;
+    struct MirrorRow { int32_t block, slot; };
+    std::vector<MirrorRow> mirror_pending_;
+    bool move_mirror(MirrorRow row, bool out);
     int64_t   own_bytes_ = 0;
     Registry* reg_ = nullptr;
     KVManager* kv_ = nullptr;

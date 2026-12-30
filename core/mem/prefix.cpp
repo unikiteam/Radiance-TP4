@@ -268,13 +268,11 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
                          (long long)p.block_size, (long long)(block_size_ / p.block_size));
     }
 
-    /* An entry can be demoted only when the host tier can hold every group in it. A streamed
-     * group's rows are its pinned mirror, addressed by the block id the sequence used, so an entry
-     * holding one stays in VRAM and is evicted whole (docs/KV-STREAMING.md §4.1). */
+    /* Demotion must save every group independently of the active block ids. */
     demotable_ = true;
     for (int32_t g : groups_) {
         const KVGroupPlan* p = kv->plan(g);
-        if (p && p->streamed()) demotable_ = false;
+        if (p && p->streamed() && !p->archive_mirror) demotable_ = false;
     }
 
     interval_ = checkpoint_interval;
