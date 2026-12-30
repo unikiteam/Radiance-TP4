@@ -8,12 +8,21 @@ The sample binds to loopback. Inside a container set the listening address to
 `0.0.0.0` and publish only the intended interface and port. Mount the model
 and chat template at the configured paths. The endpoint name and effort
 mapping follow this deployment. The resolver, architecture and runtime must
-come from the same build.
+come from the same build. Pass the environment file to Docker with
+`--env-file`. If you run the binary directly, preserve the semicolon inside
+`RADIANCE_TUNE` by reading each assignment as a single string.
 
-The profile uses 32 slots, a 1,024-request queue, a 262,144-token context and
-a shared 4,456,448-token pool. A 4,194,304-token budget for long requests
-leaves 262,144 tokens of headroom. There are four slots reserved for short
-traffic. Long work is charged at the current prompt plus requested generation,
+```sh
+profile=tools/tp4/hy41/validated
+while IFS= read -r setting; do export "$setting"; done < "$profile/runtime.env"
+build/bin/radiance --config "$profile/serve.yaml" --check
+```
+
+The profile uses 32 active slots, a 262,144-token context and a shared
+4,456,448-token pool. The server allows 1,024 running and waiting choices
+in total. A 4,194,304-token budget for long requests leaves 262,144 tokens
+of headroom. Four slots are reserved for short traffic.
+Long work is charged at the current prompt plus requested generation,
 capped at the model limit. The threshold is 32,768 tokens. Short queries can
 grow into the long class, and the headroom is shared, so this is not a hard
 memory partition. The active mirror holds 32.67 GiB across all four GPUs,
@@ -116,8 +125,9 @@ automatic, named and required tools, replay, streaming and reasoning controls.
 
 The generator produces **experimental profiles** for the 4.66 bpw v1 checkpoint. They preserve
 the 262,144-token context, INT8 sparse KV, FP8 index, exact TP transfers, vision
-and Engram placement, 16 slots and 1,024 queued requests. The control uses
-five DFly2.1 proposals and an 8,192-token prefill chunk.
+and Engram placement, 16 slots and a combined limit of 1,024 running and
+waiting choices. The control uses five DFly2.1 proposals and an 8,192-token
+prefill chunk.
 
 ## Generate a trial locally
 

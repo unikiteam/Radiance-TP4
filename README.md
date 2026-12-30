@@ -21,18 +21,22 @@ Nano’s first token arrived in **23.0 seconds**, down from 73.7. We used the sa
 
 Nano’s [optional prefix caching improvements](tools/tp4/nemo/README.md#reusing-nano-prompts) cut median time to first token from **210 ms to 31 ms** across eight repeated short prompts. In two synthetic tool loops, Nano reused **98.9%** of matching input tokens, up from 29.4%. We measured the first streamed token, which can be part of the model’s reasoning before the answer appears.
 
+With **16 simultaneous 8k prompts**, Nano’s [optional mixed-batch profile](tools/tp4/nemo/README.md#serving-short-bursts) raised aggregate prefill from 9,797 to **10,994 tok/s** and aggregate decode from 879 to **997 tok/s**. Each client generated 512 tokens. The burst finished in **19.91 s**, down from 21.88 s.
+
 ## Single request and concurrent throughput
 
 **252k input tokens per request.** Prefill, time to first token and decode are for one client. The last two columns come from separate concurrent runs. Rates are in tokens/s.
 
 | Model | Prefill | First token | Decode | Clients | Combined decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| NemoChonk Nano | 10,942 | 23.0 s | 146.9 | **16** | **729.2** |
+| NemoChonk Nano | 10,942 | 23.0 s | 146.9 | **16** | **[764](tools/tp4/nemo/README.md#serving-short-bursts)** |
 | Qwen3.8 Flash-Next | 6,452 | 39.1 s | 163.1 | **16** | **797.8** |
 | Muse Glimmer 1.5 30B | 2,282 | 110.4 s | 66.4 | **2** | **124.8** |
 | DeepSeek V4.1 Flash | 5,374 | 46.9 s | 77.3 | **8** | **171.3** |
 
-See the 2.13 launch settings for [Nano](docs/tp4/profiles.md#nemochonk-nano) and [DeepSeek](docs/tp4/profiles.md#deepseek-and-shared-prefixes). The [concurrent runs](docs/tp4/interactive-213.md#concurrent-long-histories) predate the latest Nano changes. Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
+Nano’s single-client numbers use the [interactive profile](docs/tp4/profiles.md#nemochonk-nano). The 16-client result uses `m2-busy-turn` in a two-wave test. That profile reached 10,910 prefill and 144.3 decode tok/s with one client. The [earlier 16-client run](docs/tp4/interactive-213.md#concurrent-long-histories) reached 729 tok/s.
+
+See the [DeepSeek launch settings](docs/tp4/profiles.md#deepseek-and-shared-prefixes). Flash-Next and Glimmer used earlier builds. Glimmer ran one two-GPU replica per client, so we summed the two client rates.
 
 [8k and 65k tests](docs/tp4/interactive-213.md) · [Full capacity benchmarks](docs/tp4/benchmarks.md#throughput-table-method) · [Capacity data (CSV)](docs/tp4/throughput.csv) · [Benchmark client](tools/tp4/README.md)
 
@@ -53,7 +57,7 @@ For **16 independent reports** on cached 252k documents, Hy4.1 generated **443 t
 
 ## How many long requests should run together?
 
-Earlier capacity tests reached **48 simultaneous Nano decoders** and **30 DeepSeek decoders**. The last Nano client waited **74 minutes** for its first token. The last DeepSeek client waited **55 minutes**. For interactive use we budget **16 full contexts on Nano** and **8 on DeepSeek**, leaving room for shorter requests.
+Earlier capacity tests reached **48 simultaneous Nano decoders** and **30 DeepSeek decoders**. The last Nano client waited **74 minutes** for its first token. The last DeepSeek client waited **55 minutes**. For interactive use we budget **16 full contexts each on Nano and Hy4.1** and **8 on DeepSeek**, leaving room for shorter requests.
 
 When that budget fills, [extra long requests wait](docs/tp4/interactive-213.md#cache-reuse-and-queueing) on the same connection. Short requests can pass them. The server allows 1,024 running and queued choices in total.
 
