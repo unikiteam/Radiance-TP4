@@ -323,6 +323,17 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         cfg.max_tok >= 1280 && (cfg.busy_prefill_chunk <= 0 || cfg.busy_prefill_chunk >= cfg.max_tok);
     if (ds41_isolate_prefill_)
         RAD_INFO("scheduler: isolating long DeepSeek 4.1 prompt chunks for CED, with a decode turn between chunks");
+    const char* hy4_isolate = std::getenv("RADIANCE_HY4_ISOLATE_PREFILL");
+    hy4_last_card_ = -1;
+    hy4_isolate_prefill_ = hy4_isolate && !std::strcmp(hy4_isolate, "1") && prog.meta.arch_id &&
+        std::string_view(prog.meta.arch_id) == "hyv4flash" && cfg.kv_streams &&
+        cfg.prefill_span == 1 && geo_.span == 1 && !geo_.exact && !prog.encoder.bidirectional &&
+        cfg.mixed_step_target_ms == 0 && cfg.long_prefill_token_threshold == 0 &&
+        cfg.max_tok > 0 && geo_.quantum > 0 && cfg.max_tok % geo_.quantum == 0 &&
+        (cfg.busy_prefill_chunk <= 0 || cfg.busy_prefill_chunk >= cfg.max_tok);
+    if (hy4_isolate_prefill_)
+        RAD_INFO("scheduler: rotating streamed Hy4 prompt chunks from %lld tokens, with separate decode turns",
+                 (long long)long_budget_.threshold);
     /* The shared-prefix policy only proposes checkpoint positions. Real prefix
      * equality and state compatibility are still checked by the existing cache.
      * The old switch stays architecture-specific for mixed-model installations. */
@@ -381,6 +392,23 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                 RAD_INFO("scheduler: Nano additional tail checkpoints from %lld reusable tokens past each boundary",
                          (long long)nemo_tail_min_);
         }
+    }
+    hy4_tail_min_ = 0;
+    if (const char* v = std::getenv("RADIANCE_HY4_TAIL_MIN");
+        v && *v && prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "hyv4flash" &&
+        cfg.prefix_cache && cfg.checkpoint_slots != 0 && cfg.prefill_tail_snapshot &&
+        !cfg.prefill_tail_64 && geo_.checkpoints() && !geo_.exact && !geo_.window_ckpt &&
+        cfg.prefill_span == 1) {
+        const char* end = v + std::strlen(v);
+        const auto result = std::from_chars(v, end, hy4_tail_min_);
+        if (result.ec != std::errc{} || result.ptr != end || hy4_tail_min_ < 0 ||
+            hy4_tail_min_ >= geo_.checkpoint_interval) {
+            RAD_ERR("RADIANCE_HY4_TAIL_MIN must be zero or a positive token count below the checkpoint interval");
+            return RAD_E_INVAL;
+        }
+        if (hy4_tail_min_ > 0)
+            RAD_INFO("scheduler: Hy4.1 editable tails from %lld reusable tokens past each boundary",
+                     (long long)hy4_tail_min_);
     }
     mixed_target_.reset();
     m_.mixed_step_target_prefill_cap = 0;
@@ -2088,7 +2116,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * rewritten suffix. Use the history end for chat, where the generation
          * prompt can change. Cut at a real step boundary just as for hist_cut:
          * this also handles a suffix that straddles the last two chunks. */
-        int64_t editable = -1;
+        const int64_t hy_tail = hy4_editable_tail(n_target, r);
+        int64_t editable = hy_tail;
         const int64_t edit_end = chat ? r->history_end : n_target;
         if (cfg_.prefill_tail_64 && cfg_.prefix_cache && cfg_.prefill_tail_snapshot &&
             !geo_.window_ckpt && geo_.quantum == 16 && I >= 8192 && geo_.span == 1 &&
@@ -2103,7 +2132,11 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         const int64_t hist = editable > 0 ? editable :
                              chat ? std::max<int64_t>(tail_checkpoint(r->history_end, false, r), 0) : 0;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
-        if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
+        /* An interval exactly at the end of the prompt would replace the
+         * editable checkpoint under tip-only. Also skip it on the next step
+         * that consumes the remaining suffix, even without history_end. */
+        const int64_t save_until = hy_tail > 0 ? hy_tail : chat ? r->history_end : INT64_MAX;
+        if ((geo_.window_ckpt && !geo_.window_periodic) || next > save_until) {
             /* An explicit tail-only policy should not pay for intermediate window copies or chunk
              * splits just to retire those snapshots; and a chat prompt's generation prompt does
              * not split or snapshot on an interval boundary past history_end. */
@@ -2144,7 +2177,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (checkpoint_pos) *checkpoint_pos = wtail;
         } else if ((geo_.window_ckpt && n_computed + want == next) ||
                    (!geo_.window_ckpt && (n_computed + want) % I == 0 &&
-                    (!chat || n_computed + want <= r->history_end))) {
+                    n_computed + want <= save_until)) {
             if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         } else if (n_computed + want == n_target) {
             /* Also one at the prompt's tail. The next turn resumes from the deepest snapshot
@@ -2344,13 +2377,16 @@ int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t bud
      * ever wanted) merged with the tail's, the history's and the request's own point. */
     const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
                       cfg_.prefill_tail_snapshot;
-    const int64_t upto = chat ? std::min<int64_t>(end, r->history_end) : end;
+    const int64_t hy_tail = hy4_editable_tail(n_target, r);
+    const int64_t upto = std::min(end, hy_tail > 0 ? hy_tail : chat ? r->history_end : end);
     int64_t pts[kMaxStepCkpts + 4];
     int n = 0;
     for (int64_t p = (n_computed / I + 1) * I; p <= upto && n <= inside_cuts_; p += I)
         pts[n++] = p;
     int64_t extra[3] = { -1, -1, -1 };
-    if (!geo_.exact && chat)
+    if (hy_tail > 0)
+        extra[0] = hy_tail;
+    else if (!geo_.exact && chat)
         extra[0] = tail_checkpoint(r->history_end, true, r);
     else if (!geo_.exact && cfg_.prefill_tail_snapshot)
         extra[0] = tail_checkpoint(n_target, true, r);
@@ -2387,6 +2423,23 @@ int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t bud
         for (int i = 0; i + 1 < n; ++i) more->pos[i] = pts[i];
     }
     return want;
+}
+
+/* Hy4.1 chat can replace the last template tokens even when the prompt
+ * ends on an interval. Keep at least one block available for the edit and
+ * for recomputing logits on an exact repeat. BatchBuilder::ckpt_next
+ * already includes both candidate positions. Only cut an original text
+ * prompt, never a partial planning probe, media run or preempted output. */
+int64_t Scheduler::hy4_editable_tail(int64_t target, const Request* r) const {
+    if (!hy4_tail_min_ || !r || target != (int64_t)r->prompt.size() ||
+        !r->output.empty() || r->media || r->score || r->embed || r->token_scores ||
+        r->parcel_out || r->parcel_in || r->history_end > target)
+        return -1;
+    const int64_t Q = geo_.quantum;
+    const int64_t room = target - std::max<int64_t>(Q, 16);
+    if (room < hy4_tail_min_) return -1;
+    const int64_t cut = (r->history_end > 0 ? std::min(room, r->history_end) : room) / Q * Q;
+    return cut % geo_.checkpoint_interval >= hy4_tail_min_ ? cut : -1;
 }
 
 /* The tail checkpoint of a `target`-token prompt, or -1. Under --prefix-resume exact, where its
@@ -3382,6 +3435,41 @@ int32_t Scheduler::reserve_ds41_prefill(int64_t budget) {
     return kv_->can_grow(r.id, end) && kv_->ensure_from(r.id, end, r.n_computed) == RAD_OK ? slot : -1;
 }
 
+/* kvstream_step_runs copies the prior history of every sequence in a staged pass.
+ * A small share of the budget can therefore cost a full prompt copy on every layer.
+ * Among equal-priority long requests rotate one legal chunk at a time, keeping the
+ * ordinary queue order intact even when a card is returned and reused. */
+int32_t Scheduler::reserve_hy4_prefill(int64_t& tokens, int64_t& checkpoint) {
+    int32_t first = -1, next = -1;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running || s.exporting || s.export_busy() || s.card < 0) return -1;
+        const Request& r = *s.req;
+        if (r.priority != reqs_[(size_t)running_.front()]->req->priority ||
+            !long_budget_.is_long(r) || r.media || r.embed || r.score || r.token_scores ||
+            r.parcel_out || kv_->has_runtime_window(r.id)) return -1;
+        const int64_t target = s.seq_len();
+        if (r.n_computed >= (int64_t)r.prompt.size() && r.n_computed + 1 >= target) continue;
+        if (!r.output.empty() || target != (int64_t)r.prompt.size() ||
+            r.n_computed % geo_.quantum || (r.n_cached && target - r.n_computed <= tokens))
+            return -1;  // leave recomputes and short cache-hit suffixes on the normal walk
+        if (first < 0 || s.card < reqs_[(size_t)first]->card) first = slot;
+        if (s.card > hy4_last_card_ && (next < 0 || s.card < reqs_[(size_t)next]->card))
+            next = slot;
+    }
+    if (next < 0) next = first;
+    if (next < 0) return -1;
+    const Request& r = *reqs_[(size_t)next]->req;
+    /* With multiple runners inside_now_ is false when inside cuts are supported.
+     * Keep all ordinary interval, shared-head, history and editable tail splits. */
+    tokens = plan_chunk(r.n_computed, (int64_t)r.prompt.size(), tokens, &checkpoint,
+                        r.checkpoint_at, &r);
+    if (tokens <= 0) return -1;
+    const int64_t end = r.n_computed + tokens;
+    // Reserve before skipping anyone. On pressure the unrestricted walk can reclaim or decode.
+    return kv_->can_grow(r.id, end) && kv_->ensure_from(r.id, end, r.n_computed) == RAD_OK ? next : -1;
+}
+
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
@@ -3555,7 +3643,7 @@ const RadBatch* Scheduler::step(int* status) {
     held_prefill_ = 0;
     held_decode_ = 0;
     if (!any_decoding) interleave_left_ = 0;
-    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || nemo_split_target_)
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || hy4_isolate_prefill_ || nemo_split_target_)
         hold_prefill = interleave_left_ > 0;
 
     /* A running chunk can spend the full step before the first waiter is even
@@ -3727,10 +3815,45 @@ const RadBatch* Scheduler::step(int* status) {
         }
     }
 
-    const bool isolated = ds41_isolate_prefill_ && !short_turn && !hold_prefill && !tree_ && !overdue &&
+    int64_t isolated_tokens = budget, isolated_checkpoint = -1;
+    const bool hy4_turn = hy4_isolate_prefill_ && has_runnable_prefill &&
+        turn == Turn::Normal && !protect_decode && span_slot < 0;
+    const auto remaining_credits = [&] {
+        auto credits = limits.credits(admit_cap);
+        for (int32_t id : running_) {
+            const auto& p = reqs_[(size_t)id]->req;
+            if (p) credits.use(limits.charge(*p, ctx_limit_));
+        }
+        return credits;
+    };
+    /* A free card does not imply a long prompt can start. Do not copy every
+     * running history on every chunk just because another long is queued.
+     * Check each waiter independently: score_waiting may change the order,
+     * and a short behind a blocked long can always use its reserved slot.
+     * Leave priorities, invalid requests and special admission to the usual walk. */
+    const auto hy4_budget_blocked = [&] {
+        if (!hy4_turn || !limits.limit) return false;
+        const auto available = remaining_credits();
+        const auto& first = reqs_[(size_t)running_.front()]->req;
+        if (!first) return false;
+        for (int32_t id : waiting_) {
+            const SchedReq& w = *reqs_[(size_t)id];
+            if (!w.req || w.req->state != ReqState::Waiting || w.req->media ||
+                w.req->priority != first->priority ||
+                (ctx_limit_ > 0 && w.seq_len() >= ctx_limit_)) return false;
+            auto probe = available;
+            if (probe.allows(limits.charge(*w.req, ctx_limit_), limits.limit)) return false;
+        }
+        return true;
+    };
+    const bool isolated = (ds41_isolate_prefill_ || hy4_turn) &&
+        !short_turn && !hold_prefill && !tree_ && !overdue &&
         running_.size() >= 2 && enc_want_.empty() &&
-        (waiting_.empty() || free_cards_.empty() || (int64_t)running_.size() >= admit_cap) &&
-        (span_slot = reserve_ds41_prefill(budget)) >= 0;
+        (waiting_.empty() || free_cards_.empty() || (int64_t)running_.size() >= admit_cap ||
+         hy4_budget_blocked()) &&
+        (span_slot = hy4_turn ? reserve_hy4_prefill(isolated_tokens, isolated_checkpoint)
+                              : reserve_ds41_prefill(budget)) >= 0;
+    if (isolated && hy4_turn && any_decoding) ++held_decode_;  // no ahead step without those rows
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
      * decode rows and the chunked path over its prefill rows, so a verifying row rolls back as in
@@ -3829,7 +3952,8 @@ const RadBatch* Scheduler::step(int* status) {
             ++held_decode_; ++i; continue;
         }
         if (isolated) {
-            want = budget;  /* full chunk, no checkpoint, KV already reserved */
+            want = isolated_tokens;  /* KV already reserved */
+            ckpt = isolated_checkpoint;
         } else if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
@@ -4088,11 +4212,7 @@ const RadBatch* Scheduler::step(int* status) {
         if (limits.limit && !waiting_.empty()) {
             /* Recompute after any releases. Partial prefills, restores and
              * speculative decoders pay their whole reservation. */
-            credits = limits.credits(admit_cap);
-            for (int32_t id : running_) {
-                const auto& p = reqs_[(size_t)id]->req;
-                if (p) credits.use(limits.charge(*p, ctx_limit_));
-            }
+            credits = remaining_credits();
         }
         while (at < waiting_.size() &&
                (int64_t)(running_.size() + took_.size()) < admit_cap &&
@@ -4479,7 +4599,8 @@ const RadBatch* Scheduler::step(int* status) {
         decodes_at_prefill_ = m_.steps_decode;
         interactive_prefills_ = turn == Turn::Interactive ? interactive_prefills_ + 1 : 0;
     }
-    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || nemo_split_target_) {
+    if (isolated && hy4_turn) hy4_last_card_ = reqs_[(size_t)span_slot]->card;
+    if (cfg_.prefill_interleave != 0 || ds41_isolate_prefill_ || hy4_isolate_prefill_ || nemo_split_target_) {
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
          * to interleave, and holding would only keep the next request out. Nor after a chunk cut
          * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and

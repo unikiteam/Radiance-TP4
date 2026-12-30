@@ -33,6 +33,20 @@ constexpr int64_t kEmbd = 64;
 constexpr int64_t kLcRank = 16;
 constexpr int64_t kLcInter = 64;
 
+struct IxEnv {
+    const char* key;
+    bool present;
+    std::string saved;
+    IxEnv(const char* k, const char* value)
+        : key(k), present(std::getenv(k)), saved(present ? std::getenv(k) : "") {
+        ::setenv(key, value, 1);
+    }
+    ~IxEnv() {
+        if (present) ::setenv(key, saved.c_str(), 1);
+        else ::unsetenv(key);
+    }
+};
+
 MetaKV hy4_base_meta() {
     RadModelMeta m{};
     m.n_embd = kEmbd;
@@ -427,24 +441,18 @@ TEST(hyv4flash_tp4_shared_mirror_covers_trunk_and_dfly_publication) {
     mk.set("text_config.kv_lora_rank", "512");
     mk.set("text_config.index_head_dim", "128");
     mk.set("text_config.qk_rope_head_dim", "64");
-    auto declare = [&](RadBuilder& b, RadBuildCtx ctx, bool shared) {
-        const char* key = "RADIANCE_HY4_SHARED_KV";
-        const char* prior = std::getenv(key);
-        const std::string saved = prior ? prior : "";
-        const bool present = prior != nullptr;
-        ::setenv(key, shared ? "1" : "0", 1);
+    auto declare = [&](RadBuilder& b, RadBuildCtx ctx, bool shared, bool claim = false) {
+        IxEnv mirror("RADIANCE_HY4_SHARED_KV", shared ? "1" : "0");
+        IxEnv direct("RADIANCE_HY4_RING_CLAIM", claim ? "1" : "0");
         b.kv_block = 4;
-        const int rc = hyv4flash::declare(&b, mk.meta(), &ctx);
-        if (present) ::setenv(key, saved.c_str(), 1);
-        else ::unsetenv(key);
-        return rc;
+        return hyv4flash::declare(&b, mk.meta(), &ctx);
     };
-    for (int rank = 0; rank < 4; ++rank) {
+    for (bool claim : {false, true}) for (int rank = 0; rank < 4; ++rank) {
         auto ctx = hy4_ctx(rank, 4);
         ctx.kv_dtype = RAD_I8;
         ctx.kv_resident_blocks = 64;
         RadBuilder b;
-        REQUIRE_EQ(declare(b, ctx, true), RAD_OK);
+        REQUIRE_EQ(declare(b, ctx, true, claim), RAD_OK);
         const rad_kvgroup kv = sparse_kv_handle(b);
         REQUIRE(kv);
         CHECK(b.kv_groups[kv - 1].replicated);
@@ -517,7 +525,16 @@ TEST(hyv4flash_tp4_shared_mirror_covers_trunk_and_dfly_publication) {
                 REQUIRE(i >= 2 && i + 2 < issues.size());
                 CHECK(op(i - 2) == "fill" && op(i - 1) == "all_gather");
                 CHECK(op(i + 1) == "all_gather");
-                CHECK_EQ(issues[i].opd.size(), (size_t)6);  // never claim a staged slot
+                const auto& args = issues[i].opd;
+                REQUIRE_EQ(args.size(), size_t(claim && !stage ? 7 : 6));
+                if (args.size() == 7) {
+                    // Private per-layer maps on every rank, even the three mirror readers.
+                    const int64_t layer = args[3].offset;
+                    REQUIRE(layer >= 0 && layer < layers);
+                    CHECK(args[4].raw == res.data() + layer * blocks);
+                    CHECK(args[6].raw == reverse.data() + layer * slots);
+                    CHECK_EQ(args[6].rows, slots);
+                }
                 if (stage) {
                     REQUIRE(stores < h.ctx.stages.size());
                     CHECK_EQ(h.ctx.stages[stores].issue, i - 2);
@@ -944,19 +961,6 @@ TEST(hyv4flash_dfly21_numerical_parity_tp1_and_tp4) {
 }
 
 namespace {
-struct IxEnv {
-    const char* key;
-    bool present;
-    std::string saved;
-    IxEnv(const char* k, const char* value)
-        : key(k), present(std::getenv(k)), saved(present ? std::getenv(k) : "") {
-        ::setenv(key, value, 1);
-    }
-    ~IxEnv() {
-        if (present) ::setenv(key, saved.c_str(), 1);
-        else ::unsetenv(key);
-    }
-};
 
 /* Replay the recorded offsets against irregular sequence boundaries. A wrong shift
  * at a rank or tile boundary would select pages from a different conversation. */

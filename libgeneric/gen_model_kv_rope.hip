@@ -471,8 +471,23 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_
         kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
         if (mirror_rank == 0) __threadfence_system();
     }
-    const int32_t sl = gen_kv_stream_claim(res, slot_block, blk, slots, res[blk],
+    int32_t sl;
+    if (slot_block) {
+        // Other token rows in this page may concurrently claim its identity
+        // slot. Read the map atomically and issue at most one claim per row.
+        // The resolver reads the data only after the store kernel completes.
+        __shared__ int32_t row_slot;
+        if (threadIdx.x == 0) {
+            const int32_t rs = __hip_atomic_load(res + blk, __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_AGENT);
+            row_slot = gen_kv_stream_claim(res, slot_block, blk, slots, rs,
                                            gen_kv_stream_first(slot, t, s, off));
+        }
+        __syncthreads();
+        sl = row_slot;
+    } else {
+        sl = res[blk];
+    }
     if (sl >= 0 && (uint32_t)sl < slots)
         kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
 }

@@ -33,11 +33,13 @@ struct Engram;
 
 /* The planes every Engram layer shares.
  *
- * The ids and the gathered rows are host-domain buffers, as rad_block_ple.h declares its own: the
+ * By default the ids and the gathered rows are host-domain buffers, as in rad_block_ple.h. The
  * table's placement (--ngram-placement) is decided after the declare, and a table on `disk` is
  * gathered by libavx's host kernel, which reads the ids and writes the rows in the host arena. The
  * host arena is mapped, so a device gather (vram, ram) and the norm behind it read and write them
- * over the link instead (3 KiB of rows and 64 bytes of ids a token).
+ * over the link instead (3 KiB of rows and 64 bytes of ids a token). With a device gather,
+ * RADIANCE_HY4_ENGRAM_DEVICE=1 keeps these intermediates on the card. The table can still
+ * live in pinned RAM. Disk placement and host-only gathers require the default path.
  *
  * The read-ahead (RadBatch::n_ahead, docs/OPS.md "ahead_ids and ahead"): a prefill chunk's
  * engram_ids also hashes up to kAheadChunks steps of the prompt that follows it into `ahead`, and
@@ -50,10 +52,11 @@ struct EngramWire {
     /* The ahead queue's depth in steps: core/sched/batch.cpp's k_ahead_chunks (as kAheadChunks in
      * rad_block_ple.h); a larger offer is clamped to the buffer. */
     static constexpr int64_t kAheadChunks = 2;
-    rad_buf ids = 0;      /* [T, heads] i32, host domain */
+    bool device_scratch = false;
+    rad_buf ids = 0;      /* [T, heads] i32 per hashed layer */
     rad_buf ahead = 0;    /* [kAheadChunks * T, heads] i32, host domain: the following prompt's ids */
     rad_buf mask = 0;     /* [T] i32 */
-    rad_buf raw = 0;      /* [T, heads * hd] the gathered rows, host domain */
+    rad_buf raw = 0;      /* [T, heads * hd] the gathered rows */
     rad_buf q = 0;        /* [T * heads, hd] e4m3, the round trip's codes */
     rad_buf qs = 0;       /* [T * heads, 1] f32 */
     rad_buf rt = 0;       /* [T, heads * hd] the round trip */
@@ -134,12 +137,14 @@ struct EngramWire {
         multi = (K >= 2) && maps_same && rad_op_declared(b, "engram_ids_multi");
         const int64_t id_rows = (multi ? K : 1) * T;
         const int64_t ah_rows = (multi ? K : 1) * kAheadChunks * T;
-        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT,
-                     RAD_DOMAIN_HOST);
+        const char* device = std::getenv("RADIANCE_HY4_ENGRAM_DEVICE");
+        device_scratch = g.world == 4 && !taps_on() && device && !std::strcmp(device, "1");
+        const int domain = device_scratch ? RAD_DOMAIN_DEVICE : RAD_DOMAIN_HOST;
+        ids = decl_b(b, nm.f("eg.ids"), RAD_I32, { id_rows, H }, RAD_BUF_TRANSIENT, domain);
         ahead = decl_b(b, nm.f("eg.ids_ahead"), RAD_I32, { ah_rows, H }, RAD_BUF_TRANSIENT,
                        RAD_DOMAIN_HOST);
         mask = decl_b(b, nm.f("eg.mask"), RAD_I32, { T });
-        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        raw = decl_b(b, nm.f("eg.rows"), RAD_BF16, { T, W }, RAD_BUF_TRANSIENT, domain);
         /* The round trip's three planes are declared by Engram::declare, where the table's own
          * encoding says whether the rows go through an E4M3 round trip at all: a model whose
          * table is already E4M3 -- hy4-flash-bf16-f32, the served u3 -- declares none, and the wire
@@ -517,6 +522,11 @@ struct Engram {
             return false;
         };
         if (hashless) return fail_hashless();
+        if (w.device_scratch && rad_op_domain(c, op_gather) != RAD_DOMAIN_DEVICE) {
+            rad_step_fail(c, "hyv4flash: RADIANCE_HY4_ENGRAM_DEVICE requires a device "
+                             "embed_lookup_q kernel and a GPU-accessible Engram table");
+            return false;
+        }
         if (w.multi && layer == hist_layer && w.all)
             for (const Engram* eg : *w.all)
                 if (eg->hashless) return fail_hashless();
@@ -538,7 +548,7 @@ struct Engram {
             return false;
         };
         const int64_t A =
-            P > 0 && any_host_gather()
+            P > 0 && !w.device_scratch && any_host_gather()
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {

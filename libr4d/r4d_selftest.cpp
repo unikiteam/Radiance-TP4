@@ -30506,7 +30506,7 @@ static void kv_resolve_case(const Plugin& pl) {
     auto run = [&](const char* label, State& c,
                    const std::vector<std::vector<int32_t>>& sels,
                    const std::vector<std::vector<int32_t>>& nsels,
-                   int64_t band = -1, int want_kernel = RAD_OK) {
+                   int64_t band = -1, int want_kernel = RAD_OK, int hit_tiles = 0) {
         std::vector<void*> d(8, nullptr);
         const size_t bytes[8] = { (size_t)(c.M * c.pitch) * 4, (size_t)c.M * 4,
                                   (size_t)c.blocks * 4, (size_t)c.slots * 4,
@@ -30544,6 +30544,18 @@ static void kv_resolve_case(const Plugin& pl) {
         if (need < 0) { ok(label, false, "scratch hook refused"); return; }
         ad.scratch_bytes = need;
         if (need > 0) ad.scratch = dalloc((size_t)need);
+        /* In the opt-in cases, the first call is all hits. Verify the per-tile
+         * lookup counts so accidentally running the serial path fails the test. */
+        const char* tile_env = std::getenv("RADIANCE_HY4_KV_HIT_TILES");
+        const bool check_probe = hit_tiles > 0 && tile_env && !std::strcmp(tile_env, "1");
+        if (check_probe) {
+            std::vector<int32_t> blank((size_t)hit_tiles, -1);
+            if (!ad.scratch || need < (int64_t)hit_tiles * 4) {
+                ok(label, false, "missing tile scratch");
+                return;
+            }
+            st_memcpy(ad.scratch, blank.data(), blank.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+        }
         bool pass = true;
         std::string why;
         for (size_t k = 0; k < sels.size() && pass; ++k) {
@@ -30567,6 +30579,15 @@ static void kv_resolve_case(const Plugin& pl) {
             }
             /* A refusal case has nothing to compare: the device wrote nothing. */
             if (want_kernel != RAD_OK) break;
+            if (k == 0 && check_probe) {
+                std::vector<int32_t> expect((size_t)hit_tiles, 0);
+                for (size_t q = 0; q < nsels[k].size(); ++q)
+                    expect[q % (size_t)hit_tiles] += nsels[k][q];
+                if (dget<int32_t>(ad.scratch, (size_t)hit_tiles) != expect) {
+                    pass = false;
+                    why = "missing or incorrect Hy4 all-hit probe";
+                }
+            }
             for (int i = 0; i < 8 && pass; ++i) {
                 std::vector<uint8_t> got = dget<uint8_t>(d[(size_t)i], bytes[i]);
                 for (size_t j = 0; j < bytes[i]; ++j)
@@ -30686,6 +30707,48 @@ static void kv_resolve_case(const Plugin& pl) {
         const std::string name =
             fmt("kv_resolve copies a whole block byte for byte (%lld bytes)", (long long)bb);
         run(name.c_str(), c, { { 0, 3, 1, 2 } }, { { 4 } });
+    }
+
+    /* Hy4 INT8 prefill, with every slot occupied and the resident map reversed.
+     * The same slots are touched across CTAs. A single missing id in tile 255
+     * must cancel *all* rewrites before CLOCK runs. The same selection then hits.
+     * Inactive tails stay -1 and an empty call still advances the epoch. */
+    {
+        constexpr int M = 513, pitch = 513, slots = 768;
+        State c; seed(c, M, 1024, slots, pitch, 4 * 656);
+        for (int s = 0; s < slots; ++s) {
+            const int b = slots - 1 - s;
+            c.sblk[s] = b;
+            c.res[b] = s;
+            c.sst[2 * s + 1] = s & 3;
+            put(c, s, b);
+        }
+        c.ctl[0] = 87; c.ctl[1] = slots - 3; c.ctl[2] = 9; c.ctl[3] = 1;
+        c.ctl[6] = -10; c.ctl[8] = -3;   /* carry across the low words of both counters */
+        std::vector<int32_t> sel(M * pitch, -1), ns(M);
+        for (int q = 0; q < M; ++q) {
+            ns[q] = q % 11 ? pitch - (q % 7) : 0;
+            for (int j = 0; j < ns[q]; ++j) sel[q * pitch + j] = (q * 11 + j) % 640;
+        }
+        std::vector<int32_t> one_miss = sel;
+        one_miss[511 * pitch + ns[511] - 1] = 800;
+        run("kv_resolve Hy4 tiled non-identity hits, late miss, hits and empty rows", c,
+            { sel, one_miss, one_miss, sel }, { ns, ns, ns, std::vector<int32_t>(M, 0) },
+            8192, RAD_OK, 256);
+    }
+    {
+        /* Smallest fast-path shape, maximum duplicate contention and an
+         * overflowing miss pass with every resident protected by a hit. */
+        constexpr int M = 128, pitch = 512, slots = 256;
+        State c; seed(c, M, slots + 1, slots, pitch, 4 * 656);
+        for (int s = 0; s < slots; ++s) {
+            c.sblk[s] = c.res[s] = s;
+            put(c, s, s);
+        }
+        std::vector<int32_t> sel(M * pitch, 7), ns(M, pitch), overflow = sel;
+        for (int j = 0; j <= slots; ++j) overflow[j] = j;
+        run("kv_resolve Hy4 tiled duplicate hits then overflow", c, { sel, overflow },
+            { ns, ns }, 8192, RAD_OK, M);
     }
 
     /* The launch widths the geometry's band hid: `M` arrives as the band ceiling (2048) while the
@@ -31262,7 +31325,7 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
     struct State {
         int64_t M, blocks, slots, bs, kvh, hd, row, rope, row_elems;
         std::vector<uint16_t> k, v;
-        std::vector<int32_t>  sm, res;
+        std::vector<int32_t>  sm, res, slot_block;
         std::vector<uint8_t>  host, ring;
     };
     auto seed = [eb, kdt](State& c, int64_t M, int64_t blocks, int64_t slots, int64_t bs, int64_t kvh,
@@ -31291,12 +31354,13 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
      * pointer, which is the same bytes by construction. */
     auto run = [&](const char* label, State& c, int want_kernel = RAD_OK,
                    bool mapped_host = false, int mirror_rank = -1, int caller = -1, int world = 4) {
-        void* d[6] = {};
-        const size_t bytes[6] = {
+        const int nt = c.slot_block.empty() ? 6 : 7;
+        void* d[7] = {};
+        const size_t bytes[7] = {
             c.k.size() * 2, c.v.size() * 2, c.sm.size() * 4,
-            c.ring.size(), (size_t)c.res.size() * 4, c.host.size() };
+            c.ring.size(), (size_t)c.res.size() * 4, c.host.size(), c.slot_block.size() * 4 };
         void* host_mapped = nullptr;   /* operand 5's host pointer, when it is host memory */
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < nt; ++i) {
             if (i == 5 && mapped_host) {
                 if (hipHostMalloc(&host_mapped, bytes[5], hipHostMallocMapped) != hipSuccess ||
                     !host_mapped) {
@@ -31315,12 +31379,12 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
         }
         const std::vector<std::vector<int64_t>> shapes = {
             { c.M, c.kvh, c.hd }, { c.M, c.kvh, c.hd }, { c.M },
-            { c.slots, c.kvh, c.bs, c.row_elems }, { c.blocks }, { c.blocks, c.row } };
-        const uint32_t dts[6] = { RAD_BF16, RAD_BF16, RAD_I32, kdt, RAD_I32, RAD_U8 };
-        const void* hp[6] = { c.k.data(), c.v.data(), c.sm.data(), c.ring.data(), c.res.data(),
-                              c.host.data() };
+            { c.slots, c.kvh, c.bs, c.row_elems }, { c.blocks }, { c.blocks, c.row }, { c.slots } };
+        const uint32_t dts[7] = { RAD_BF16, RAD_BF16, RAD_I32, kdt, RAD_I32, RAD_U8, RAD_I32 };
+        const void* hp[7] = { c.k.data(), c.v.data(), c.sm.data(), c.ring.data(), c.res.data(),
+                              c.host.data(), c.slot_block.data() };
         std::vector<RadTensor> th, td;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < nt; ++i) {
             th.push_back(T((void*)hp[i], dts[i], shapes[(size_t)i]));
             td.push_back(T(d[i], dts[i], shapes[(size_t)i]));
             if (i == 5 && mapped_host) std::memcpy(host_mapped, hp[5], bytes[5]);
@@ -31330,8 +31394,8 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
             PI("block_size", c.bs), { "kv_dtype", RAD_P_STR, 0, 0, kvd, 0 } };
         if (c.rope) ps.push_back(PI("rope_dim", c.rope));
         RadArgs ah{}, ad{};
-        ah.t = th.data(); ah.n_t = 6; ah.p = ps.data(); ah.n_p = (int)ps.size(); ah.world_size = 1;
-        ad.t = td.data(); ad.n_t = 6; ad.p = ps.data(); ad.n_p = (int)ps.size(); ad.world_size = 1;
+        ah.t = th.data(); ah.n_t = nt; ah.p = ps.data(); ah.n_p = (int)ps.size(); ah.world_size = 1;
+        ad.t = td.data(); ad.n_t = nt; ad.p = ps.data(); ad.n_p = (int)ps.size(); ad.world_size = 1;
         const int rr = oracle->launch(&ah, nullptr);
         // libref has already produced a private ring and full mirror. Borrowers
         // must leave every sentinel byte of the mapped mirror alone.
@@ -31349,7 +31413,7 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
         std::string why;
         if (!pass) why = fmt("libref rc=%d kernel rc=%d (wanted %d)", rr, rc, want_kernel);
         if (pass && want_kernel == RAD_OK) {
-            for (int i = 0; i < 6 && pass; ++i) {
+            for (int i = 0; i < nt && pass; ++i) {
                 std::vector<uint8_t> got(bytes[i]);
                 if (i == 5 && mapped_host)
                     std::memcpy(got.data(), host_mapped, bytes[i]);
@@ -31410,6 +31474,20 @@ static void kv_store_streamed_case(const Plugin& pl, const char* row, const char
             State c; seed(c, 4, 3, 2, 4, 1, 288, { 1, 5, 6, -1 }, { -1, 0, -1 }, 64);
             std::fill(c.host.begin(), c.host.end(), 0xa5);
             run(fmt("kv_store_streamed_i8 Hy4 latent mirror rank %d", rank).c_str(),
+                c, RAD_OK, true, rank);
+        }
+        // Seven operands enable identity claims. Compare both maps as well as
+        // all bytes. Page 0 has four competing row CTAs, 1's slot belongs to
+        // page 5, 2 appends without row zero, 3 starts a short page, 4 lies
+        // beyond the ring, and 5 updates its existing non-identity slot.
+        for (int rank = 0; rank < 4; ++rank) {
+            State c; seed(c, 19, 6, 4, 4, 1, 288,
+                          { 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17, 18, 19, 21, 22, -1 },
+                          { -1, -1, -1, -1, -1, 1 }, 64);
+            c.slot_block = { -1, 5, -1, -1 };
+            std::fill(c.host.begin(), c.host.end(), 0xa5);
+            std::fill(c.ring.begin(), c.ring.end(), 0x5a);
+            run(fmt("kv_store_streamed_i8 Hy4 ring claim rank %d", rank).c_str(),
                 c, RAD_OK, true, rank);
         }
         State bad;

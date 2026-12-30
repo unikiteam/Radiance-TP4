@@ -111,7 +111,7 @@ __device__ __forceinline__ int4 arij_add(const int4 a, const uint16_t* b) {
 // The rows [r0, r1) of `a`, reduced, through the junction.
 // when TAIL && lds_rows >= B, process B rows per pass so each float4 load of the 384 KiB
 // `fn` matrix is shared across B rows (75% less L2 traffic at B=4). Per-row arithmetic is identical.
-template <int HC, bool POST, bool TAIL>
+template <int HC, bool POST, bool TAIL, bool WAVE>
 __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, uint16_t* a,
                                           JuncRow r, int r0, int r1, uint64_t pp, uint64_t hp,
                                           uint64_t xnp, uint64_t yp, uint64_t xp, int lds_rows) {
@@ -182,8 +182,8 @@ __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, 
                     if (tr.yr) tr.yr += (size_t)(row + b) * yp;
                     if (tr.xr) tr.xr += (size_t)(row + b) * xp;
                     uint16_t* yb = ybuf + (size_t)b * n;
-                    finish<HC, POST>(acc[b], L.part, L.gate, tr.scale, tr.base, tr.post_row,
-                                     (uint32_t)HC * n, tr.ieps, tr.heps, tr.pmag);
+                    finish<HC, POST, WAVE>(acc[b], L.part, L.gate, tr.scale, tr.base, tr.post_row,
+                                           (uint32_t)HC * n, tr.ieps, tr.heps, tr.pmag);
                     junction_tail<HC, POST>(L, yb, tr);
                     __syncthreads();
                 }
@@ -200,7 +200,7 @@ __device__ __forceinline__ void arij_rows(JuncLds<HC, POST>& L, uint16_t* ybuf, 
         if (tr.cq) { tr.cq += (size_t)row * tr.cqp; tr.cs += (size_t)row * tr.csp; }
         if (tr.yr) tr.yr += (size_t)row * yp;
         if (tr.xr) tr.xr += (size_t)row * xp;
-        junction_row<HC, POST, TAIL>(L, ybuf, tr);
+        junction_row<HC, POST, TAIL, WAVE>(L, ybuf, tr);
         __syncthreads();   /* ybuf and L are the next row's */
     }
 }
@@ -241,7 +241,7 @@ struct ArijPeers {
 static_assert(sizeof(ArijPeers) == sizeof(R4DArWidePeers<int4, 3>) &&
                   std::has_unique_object_representations_v<ArijPeers>,
               "ArijPeers is a kernel argument by value and carries no padding");
-template <int HC, bool POST, bool TAIL, bool ADD, class CH>
+template <int HC, bool POST, bool TAIL, bool ADD, class CH, bool WAVE = false>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
     R4D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
@@ -294,7 +294,7 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
                             : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
     for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
     __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
+    arij_rows<HC, POST, TAIL, WAVE>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp, lds_rows);
     if (CH::on) r4d_chain_done();
 }
 
@@ -359,7 +359,9 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     const int lds_rows = (j.tail && M >= nb * want_b && j.r.n <= 6144u) ? want_b : 1;
     const uint32_t lds = j.r.n * 2u * (uint32_t)lds_rows;
 #define R4D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
-    R4D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \
+    R4D_EMIT((RadStream)stream, (HC_ == 4 && TA_ && gate_wave_enabled()                             \
+                    ? ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_, HC_ == 4 && TA_>       \
+                    : ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),                     \
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \

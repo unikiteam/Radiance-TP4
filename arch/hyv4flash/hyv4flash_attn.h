@@ -624,7 +624,8 @@ struct Attn {
                                  "kv_store_streamed row to write its host mirror with");
                 return false;
             }
-            stream_store.issue(c, S, w.row, half, T, praw(kb->slot_mapping, RAD_I32, T), kv, layer);
+            stream_store.issue(c, S, w.row, half, T, praw(kb->slot_mapping, RAD_I32, T),
+                               kv, layer, staged);
             if (staged)
                 RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, half, T), bcol(w.row, half, half, T),
                             praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));

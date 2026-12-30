@@ -191,8 +191,8 @@ struct GatedMlp {
     }
 };
 
-/* Shared arm stages for MoeQ's `side` (SideOps): through stage k at at(k), whatever is
- * left at flush(). */
+/* MoeQ::Beside issues the shared arm on the same lane as the routed experts. A flush
+ * after the pass also covers a path that did not call the hook. */
 struct SharedSide {
     RadCtx*         c = nullptr;
     const GatedMlp* m = nullptr;
@@ -203,7 +203,7 @@ struct SharedSide {
         while (next <= k && next < 3) m->stage(c, x, y, T, next++);
     }
     void flush() { upto(2); }
-    static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
+    static void issue(RadCtx*, void* arg) { static_cast<SharedSide*>(arg)->flush(); }
 };
 
 /* The routed arm's activation codes (MoeWire::declare). */
@@ -304,9 +304,10 @@ struct Ffn {
     Lin lat_in{}, lat_out{};
     MoeQ moe{};
     GatedMlp shared{};
-    /* The shared arm rides MoeQ's pass (SharedSide): its buffers are marked
-     * concurrent at declare. */
+    /* A shared arm with independent scratch can run before latent_out. For a short
+     * decode pass it can also start inside MoeQ, behind the routed gate_up. */
     bool shared_side = false;
+    bool shared_beside = false;
     rad_op op_join = 0, op_ar = 0;
     rad_weight post_gain = 0;
     rad_op op_post_norm = 0;
@@ -484,6 +485,9 @@ struct Ffn {
              * which nothing in the routed span writes, and writes only its own buffers. */
             shared_side = shared.writes_own_only();
             if (shared_side) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
+            const char* beside = std::getenv("RADIANCE_HY4_SHARED_BESIDE");
+            shared_beside = shared_side && g.world == 4 && !taps_on() && !calib_dir() &&
+                            beside && !std::strcmp(beside, "1");
             op_join = mk(b, "add",
                          { RAD_RANGE("M", 1, T), RAD_INT("n", s.n_embd), RAD_STR("dtype", "bf16") },
                          {}, { w.routed, w.sout }, { w.routed });
@@ -571,12 +575,16 @@ struct Ffn {
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
-            if (shared_side) {
-                /* The shared arm behind the router's and the routed GEMMs' launches. */
-                moe.step(c, batch);
-                shared.step(c, xf, w.sout, T);
+            if (shared_beside && batch->phase == RAD_PHASE_DECODE && T <= 64 && T <= moe.c.rows) {
+                /* The junction or lat_in has already produced the shared input. Its codes
+                 * stay live through the declared shared projection. Only the independent
+                 * scratch marked above moves ahead of the routed down projection. */
+                SharedSide arm{ c, &shared, xf, w.sout, T };
+                moe.step(c, batch, MoeQ::Beside{ SharedSide::issue, &arm });
+                arm.flush();
             } else {
                 moe.step(c, batch);
+                if (shared_side) shared.step(c, xf, w.sout, T);
             }
             t_logits.step(c, brows(w.moe.logits, T), T);
             t_ids.step(c, brows(w.moe.ids, T), T);

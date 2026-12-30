@@ -130,6 +130,7 @@ inline rad_op mk_list(RadBuilder* b, const char* name, const std::vector<RadPara
 struct LatentStreamStore {
     rad_op store = 0, init = 0, ready = 0, done = 0;
     rad_buf marker = 0, peers = 0;
+    bool ring_claim = false;
 
     int declare(RadBuilder* b, Names& nm, const Shape& s, int layer, bool draft,
                 int64_t rows, rad_buf row) {
@@ -146,6 +147,8 @@ struct LatentStreamStore {
                        RAD_STR("dtype", "f32") }, {}, { marker }, { peers });
         };
         if (s.shared_kv) {
+            const char* claim = std::getenv("RADIANCE_HY4_RING_CLAIM");
+            ring_claim = claim && !std::strcmp(claim, "1");
             const char* prefix = draft ? "dfly" : "blk";
             marker = decl_b(b, nm.f("%s.%d.mirror_word", prefix, layer), RAD_F32, { 1, 4 });
             peers = decl_b(b, nm.f("%s.%d.mirror_peers", prefix, layer), RAD_F32, { 4, 4 });
@@ -166,14 +169,20 @@ struct LatentStreamStore {
 
     /* The caller has joined its own staged copy via kv_stage_wait. */
     void issue(RadCtx* c, const KVStreamLayer& k, rad_buf row, int64_t half, int64_t n,
-               RadOperand slots, rad_kvgroup group, int layer) const {
+               RadOperand slots, rad_kvgroup group, int layer, bool staged) const {
         if (ready) {
             RAD_ISSUE_N(c, init, 1, brows(marker, 1));
             RAD_ISSUE_N(c, ready, 4, brows(marker, 1), brows(peers, 4));
         }
-        RAD_ISSUE_N(c, store, n, bcol(row, 0, half, n), bcol(row, half, half, n), slots,
-                    kv_cache(group, layer), praw(k.res, RAD_I32, k.blocks),
-                    praw2(k.host, RAD_U8, k.blocks, k.bbytes));
+        /* Each rank can claim a free identity slot when this pass writes the
+         * page from row zero. Partial appends to absent pages and occupied
+         * slots fall through to kv_resolve, which still runs on every rank.
+         * A stage aliases the ring and uses block ids, never claim there. */
+        const RadOperand args[] = {
+            bcol(row, 0, half, n), bcol(row, half, half, n), slots, kv_cache(group, layer),
+            praw(k.res, RAD_I32, k.blocks), praw2(k.host, RAD_U8, k.blocks, k.bbytes),
+            praw(k.slot_block, RAD_I32, k.slots) };
+        rad_issue(c, store, args, ring_claim && !staged ? 7 : 6, n);
         if (done) RAD_ISSUE_N(c, done, 4, brows(marker, 1), brows(peers, 4));
     }
 };
@@ -630,8 +639,17 @@ struct Trunk {
  * depth-5..7 verify and multi-sequence c=2..8 decode/verify fused). */
 enum { kjRows4 = 64 };
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
-    if (world != 4) return 0;
-    return kjRows4 < max_tok ? kjRows4 : max_tok;
+    if (world != 4 || max_tok <= 0) return 0;
+    // Choose at declaration so the recorded op range and the step's branch agree. Above
+    // the cutoff (all rows for 0), step uses the existing exact reduction and local junction.
+    int64_t limit = kjRows4;
+    if (const char* value = std::getenv("RADIANCE_HY4_JUNCTION_ROWS")) {
+        char* end = nullptr;
+        const long rows = std::strtol(value, &end, 10);
+        if (*value >= '0' && *value <= '9' && *end == '\0' && rows <= kjRows4)
+            limit = rows;
+    }
+    return limit < max_tok ? limit : max_tok;
 }
 
 struct Junction {

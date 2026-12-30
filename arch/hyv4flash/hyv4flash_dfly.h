@@ -1523,7 +1523,7 @@ struct Dfly {
                                          "no kv_store_streamed row for the DFly2 draft rows");
                         return;
                     }
-                    d.stream_store.issue(c, S, row, half, M, slots, kvg, d.kvl);
+                    d.stream_store.issue(c, S, row, half, M, slots, kvg, d.kvl, staged);
                     if (staged)
                         RAD_ISSUE_N(c, d.op_store, M, bcol(row, 0, half, M), bcol(row, half, half, M),
                                     slots, kv_cache(kvg, d.kvl));

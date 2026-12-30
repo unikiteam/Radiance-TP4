@@ -88,6 +88,8 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
 constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
+/* One full top-k selection (512 four-token groups) in the wave-load prefill variant. */
+constexpr int kWaveSpanPages = 512;
 /* Fuse merge_sink into the last-arriving split block for M <= 8 (at most 8 * 4 = 32
  * (row, head-group) counters <= kMaxMlaSinkCtr). */
 constexpr int kMaxMlaSinkRows = 8;
@@ -197,11 +199,11 @@ struct SinkPro {
     int begin, end;               /* that range as this slot cuts it */
     int first;                    /* the slot's first token */
     int first_block, span;        /* the table blocks the range touches, from `first_block` */
-    bool spanned;                 /* they fit kSpanPages, so the prologue staged them in LDS */
+    bool spanned;                 /* they fit the span buffer, so the prologue staged them in LDS */
     const int* table;             /* the row's table */
 };
 
-template <bool SEL>
+template <bool SEL, int SPAN_PAGES = kSpanPages>
 __device__ __forceinline__ SinkPro sink_pro(const int* bt, const int* used, const int* cu,
                                             const int* len, const SinkMeta& m, int r) {
     SinkPro p;
@@ -222,7 +224,7 @@ __device__ __forceinline__ SinkPro sink_pro(const int* bt, const int* used, cons
     p.table = bt + (long)p.trow * m.bp;
     p.first_block = p.begin >> m.bs_shift;
     p.span = p.begin < p.end ? ((p.end - 1) >> m.bs_shift) - p.first_block + 1 : 0;
-    p.spanned = p.span <= kSpanPages;
+    p.spanned = p.span <= SPAN_PAGES;
     return p;
 }
 
@@ -240,7 +242,8 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
  * the other forms' schedule. KB: key buffers in LDS (`kb` axis). 2 double-buffers the
  * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
  * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2,
+          bool LAST_REDUCE = false, bool WAVE_LOAD = false>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
@@ -279,7 +282,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     /* The selection form's prologue reads a kernel of this pass, so it runs here, behind the
      * acquire, and fills its slice the same way the paged form's wrapper did. */
     if constexpr (SEL) {
-        pro = sink_pro<SEL>(bt, used, cu, len, m, r);
+        pro = sink_pro<SEL, WAVE_LOAD ? kWaveSpanPages : kSpanPages>(bt, used, cu, len, m, r);
         sink_spans(pro, m, tid, NT, span_pages);
         __syncthreads();
     }
@@ -378,13 +381,25 @@ __device__ __forceinline__ void mla_sink_rows_body(
     auto row_load_scale = [&](int slot, int token, long row) {
         if constexpr (KV8) *(float4*)row_scale[slot][token] = load_scale(row);
     };
+    /* A 128-thread workgroup covers exactly 16 * (32 code + 8 rotary) pieces.
+     * Keep each wave on a contiguous code row in the first four loads. The fifth
+     * handles all rotary columns, so no wave mixes copying and dequantisation.
+     * Fetch and stash share the permutation, including piece zero's visibility. */
+    static_assert(!WAVE_LOAD || (SEL && !FUSED && !LAST_REDUCE && WIDE && KV8 && HG == 1 &&
+                                kCodePieces == 32 && kRowPieces == 40 && LOADS == 5));
+    struct Piece { int token, piece; };
+    auto piece_at = [&](int j) -> Piece {
+        if constexpr (WAVE_LOAD)
+            return j < 4 ? Piece{4 * j + wave, lane} : Piece{tid >> 3, 32 + (tid & 7)};
+        const int flat = tid + j * NT;
+        return {flat / kRowPieces, flat % kRowPieces};
+    };
     auto fetch = [&](int slot) {
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
-            const int flat = tid + j * NT;
-            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
-            const int piece = flat % kRowPieces;
-            const long row = rows_at[slot][flat / kRowPieces];
+            const auto [token, piece] = piece_at(j);
+            if (LOADS * NT > kChunkPieces && token >= 16) continue;
+            const long row = rows_at[slot][token];
             /* The int8 row's scale piece is loaded by load_scale/row_load_scale; pieces [0..31]
              * are latent codes and [32..39] are rotary columns after the scales. */
             const bool ok = row >= 0;
@@ -414,9 +429,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
         const int slot = b & KMASK;
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
-            const int flat = tid + j * NT;
-            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
-            const int token = flat / kRowPieces, piece = flat % kRowPieces;
+            const auto [token, piece] = piece_at(j);
+            if (LOADS * NT > kChunkPieces && token >= 16) continue;
             if constexpr (KV8) {
                 /* The codes are the row's first D bytes, sixteen a piece, and they land where the
                  * bf16 row's eight columns would: `scale * code` as bf16, the rotated value the
@@ -1201,12 +1215,13 @@ __global__ __launch_bounds__(512) void mla_sink_bq4(
  * so the paged form takes a full `r4d_chain_wait()` (with scalar L0 invalidation) before `sink_pro`
  * reads `cu`; the selection form keeps `r4d_chain_wait_vec()` because every load behind its acquire
  * is a vector load (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0"). */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool LAST_REDUCE = false>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2,
+          bool LAST_REDUCE = false, bool WAVE_LOAD = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch,
     unsigned* ctr, SinkMeta m) {
-    __shared__ int span_pages[kSpanPages];
+    __shared__ int span_pages[WAVE_LOAD ? kWaveSpanPages : kSpanPages];
     SinkPro pro{};
     if constexpr (!SEL) {
         if (CH::on) r4d_chain_wait();
@@ -1216,9 +1231,8 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     } else {
         if (CH::on) r4d_chain_wait_vec();
     }
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
-                                                                   sinks, out, scratch, ctr, m, pro,
-                                                                   span_pages);
+    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE, WAVE_LOAD>(
+        q, qrot, kv, bt, used, cu, len, sinks, out, scratch, ctr, m, pro, span_pages);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1535,19 +1549,29 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef BQ4_EMIT2
         }
     }
-#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR)                                                     \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR>),                             \
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB, LR, WV)                                                  \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB, LR, WV>),                          \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, ctr, m)
-#define SINK_EMIT3(HG, WD, K8, FU, KB, LR)                                                         \
-    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR)                                          \
-           : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR))
-#define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
-    (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false)                                               \
-           : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
-                          : SINK_EMIT3(HG, WD, K8, false, KB, false)))
+#define SINK_EMIT3(HG, WD, K8, FU, KB, LR, WV)                                                      \
+    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB, LR, WV)                                       \
+           : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB, LR, WV))
+#define SINK_EMIT2(HG, WD, K8, KB)                                                                  \
+    (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false, false)                                         \
+           : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true, false)                          \
+                          : SINK_EMIT3(HG, WD, K8, false, KB, false, false)))
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
 #define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
+    if constexpr (SEL) {
+        static const bool wave_load = []() {
+            const char* e = std::getenv("RADIANCE_HY4_MLA_WAVE");
+            return e && !std::strcmp(e, "1");
+        }();
+        if (wave_load && !form && !stable && rows > kRowsFull && kv8 && hg == 1 &&
+            splits == 1 && !fused && !last_reduce)
+            return kb == 1 ? SINK_EMIT3(1, true, true, false, 1, false, true)
+                           : SINK_EMIT3(1, true, true, false, 2, false, true);
+    }
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);

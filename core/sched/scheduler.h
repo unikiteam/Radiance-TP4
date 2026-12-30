@@ -827,10 +827,17 @@ private:
      * chunk out gets at least one decode-only step immediately afterwards. */
     bool          ds41_isolate_prefill_ = false;
     int32_t       reserve_ds41_prefill(int64_t budget);
+    /* Stream one long Hy4 history per turn. Rotate through the bounded card indices
+     * without changing the order used by admission and preemption. */
+    bool          hy4_isolate_prefill_ = false;
+    int32_t       hy4_last_card_ = -1;
+    int32_t       reserve_hy4_prefill(int64_t& tokens, int64_t& checkpoint);
     /* Minimum reusable rows past the last interval (or prompt start) to justify a
      * nearest-resume tail cut. Zero leaves the ordinary interval policy in charge. */
     int64_t       ds41_tail_min_ = 0;
     int64_t       nemo_tail_min_ = 0;  /* additional eligible tails, never removes an existing save */
+    int64_t       hy4_tail_min_ = 0;
+    int64_t       hy4_editable_tail(int64_t target, const Request* r) const;
     bool          shared_heads_ = false;
 
     /* Diagnostic only. No raw prompts, no cache lookups by run ID and no allocation
