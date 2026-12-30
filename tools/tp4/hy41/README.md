@@ -3,7 +3,7 @@
 ## Mixed workload on four 32 GiB R9700s
 
 The [server settings](validated/serve.yaml) and [environment](validated/runtime.env)
-are a matched pair for the 4.66 bpw v1 checkpoint on a 256 GiB RAM host.
+are a matched pair for [Pearcenator's 4.66 bpw v1 checkpoint](https://huggingface.co/Pearcenator/HY4.1-Flash-IQR-4.66bpw-Radiance/tree/c56db2bc359c96a4520b0bbb215a8dc78570110b) on a 256 GiB RAM host.
 The sample binds to loopback. Inside a container set the listening address to
 `0.0.0.0` and publish only the intended interface and port. Mount the model
 and chat template at the configured paths. The endpoint name and effort
@@ -51,6 +51,18 @@ five-proposal setup. We kept five and left `RADIANCE_MLA_LAST_REDUCE` off
 because it slowed single-sequence decode on these cards.
 
 ### At 252k per request
+
+The original resident cache held 854,976 tokens. For the 16-client prefill
+comparison we used two configurations that could both fit the whole batch.
+Each ran the same uncached documents once with seed 1671 and 6,144 output
+tokens per client. We divided total input by time until every client had
+received its first token. The profiles also differ in KV ring size, expert
+settings and kernel tuning, so the gain measures the combined changes.
+
+| Streamed configuration | Time until all clients started decoding | Aggregate prefill |
+| --- | ---: | ---: |
+| 16 slots, shared KV and prefix archive | 1,022.31 s | 3,944 tok/s |
+| 32 slots, rotating prefill and tuned kernels | 796.43 s | 5,063 tok/s |
 
 With 16 independent prompts, 252,000 input tokens and 6,144 output tokens each,
 the server processed 4,032,000 uncached tokens at 5,063 tok/s. All streams
