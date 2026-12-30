@@ -1952,7 +1952,8 @@ TEST(mistrallarge5_tp4_bf16_prefill_keeps_collectives_on_lane_zero) {
     Env mirror("RAD_NEMO_SHARED_MIRROR", "1"), stripe("RAD_NEMO_INDEX_SHARD", "0"),
         distributed("RAD_NEMO_DISTRIBUTED", "0"), rows("RADIANCE_DSA_ROW_SHARD", "1"),
         dual("RADIANCE_ML5_DUAL_LANE", "1"), fuse("RADIANCE_ML5_WRN_FUSE", "1"),
-        whole("RADIANCE_ML5_MOE_ROWS", "0");
+        whole("RADIANCE_ML5_MOE_ROWS", "0"),
+        baseline("RADIANCE_NEMO_MIXED_OVERLAP", "0");
     Chonk f;
     f.release();
     f.kv.set("mtp.dsa.fp8_kv_cache", "0");
@@ -2189,6 +2190,97 @@ TEST(mistrallarge5_tp4_bf16_prefill_rejects_asymmetric_experts) {
         CHECK(mistrallarge5::models[0].get() == active);
         CHECK_EQ(probe.bufs.size(), live.bufs.size());
         CHECK_EQ(active->bf16_mode, 2);
+    }
+}
+
+TEST(mistrallarge5_tp4_mixed_overlap_preserves_decode_and_prompt_rows) {
+    PrefillEnv mode("RADIANCE_NEMO_BF16_PREFILL", "2"), mixed("RADIANCE_NEMO_MIXED_OVERLAP", "1"),
+        dual("RADIANCE_ML5_DUAL_LANE", "1"), fuse("RADIANCE_ML5_WRN_FUSE", "1"),
+        rows("RADIANCE_ML5_MOE_ROWS", "0"), mirror("RAD_NEMO_SHARED_MIRROR", "1"),
+        stripe("RAD_NEMO_INDEX_SHARD", "0"), distributed("RAD_NEMO_DISTRIBUTED", "0"),
+        stream_keys("RADIANCE_NEMO_STREAM_KEYS", "1"), decode_rows("RADIANCE_NEMO_DECODE_ROWS", "1");
+    Chonk f;
+    f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        auto ctx = build_ctx(rank, 4);
+        ctx.max_spec = 4;
+        ctx.max_tok = 4096;
+        ctx.max_ctx = 262144;
+        ctx.max_seqs = 48;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.kv_resident_blocks = 1572864;
+        ctx.kv_host_tokens = 5767168;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto& m = *mistrallarge5::models[rank];
+        REQUIRE(m.have_mtp && m.bf16_mode == 2 && m.mixed_overlap && !m.mixed_overlap_logged);
+        auto compare = [&](std::vector<int> dq, std::vector<int> pq, bool eligible) {
+            auto k = kit(b, dq, pq);
+            k->table.assign((size_t)k->b.n_seq * ctx.max_ctx, 0);
+            for (auto& gb : k->kv) {
+                const int bs = rad_kv_block_size(&b, gb.group);
+                if (bs != 1 && bs != 16) continue;
+                gb.block_table = k->table.data();
+                gb.block_size = bs;
+                gb.max_blocks = gb.block_table_pitch = (int)ctx.max_ctx / bs;
+            }
+            CHECK_EQ(mistrallarge5::mixed_bf16_prefill(m, k->b), eligible);
+            auto actual = run_passes(b, mistrallarge5::step, { k.get() }, rank, 4);
+            CHECK_PASSES(b, actual);
+            CHECK_EQ(actual[0]->lane, 0);
+            CHECK_EQ(actual[0]->joins.size(), eligible ? (size_t)m.s.n_moe * 6 : 0u);
+            for (const auto& issue : actual[0]->issues) {
+                const auto& name = b.op_of(issue.op)->op;
+                if (name == "all_reduce" || name == "all_gather") CHECK_EQ(issue.lane, 0);
+                if (issue.lane)
+                    for (const auto& x : issue.opd)
+                        if (x.kind == RAD_OPK_BUF) CHECK(rad_fake::in(b.concurrent, x.handle));
+            }
+            /* Reuse the same addresses. Compare every call including GDP's verification
+             * and prompt offsets, routing and head operands. Only issue order may differ. */
+            m.mixed_overlap = false;
+            auto serial = run_passes(b, mistrallarge5::step, { k.get() }, rank, 4);
+            m.mixed_overlap = true;
+            CHECK_PASSES(b, serial);
+            CHECK(serial[0]->joins.empty());
+            auto& x = actual[0]->issues;
+            auto& y = serial[0]->issues;
+            REQUIRE_EQ(x.size(), y.size());
+            auto by_op = [](const RecIssue& a, const RecIssue& b) { return a.op < b.op; };
+            std::stable_sort(x.begin(), x.end(), by_op);
+            std::stable_sort(y.begin(), y.end(), by_op);
+            for (size_t i = 0; i < x.size(); ++i) {
+                REQUIRE(x[i].op == y[i].op && x[i].n == y[i].n && x[i].opd.size() == y[i].opd.size());
+                for (size_t j = 0; j < x[i].opd.size(); ++j) {
+                    const auto& a = x[i].opd[j];
+                    const auto& d = y[i].opd[j];
+                    CHECK(a.kind == d.kind && a.dtype == d.dtype && a.handle == d.handle &&
+                          a.raw == d.raw && a.offset == d.offset && a.rows == d.rows && a.cols == d.cols);
+                }
+            }
+        };
+        compare({3}, {2047}, false);
+        compare({3, 3}, {}, false);
+        CHECK(!m.mixed_overlap_logged);
+        compare({1}, {2048}, true);
+        CHECK(m.mixed_overlap_logged);
+        compare({2, 1}, {4080}, true);
+        compare(std::vector<int>(15, 3), {4048}, true);
+        compare({4, 3, 2, 1}, {2048, 2016}, true);
+        compare({5, 5, 5, 1}, {4080}, true);
+        auto k = kit(b, {3}, {4080});
+        for (int i = 0; i < 7; ++i) {
+            RadBatch bad = k->b;
+            if (i == 0) bad.ckpt_cut = 16;
+            if (i == 1) bad.draft_pass = -1;
+            if (i == 2) bad.n_mm_rows = 1;
+            if (i == 3) bad.n_tok_decode = 5;
+            if (i == 4) bad.n_seq_decode = bad.n_seq;
+            if (i == 5) bad.spec_parent = bad.cu_seqlens;
+            if (i == 6) bad.control_vector = 1;
+            CHECK(!mistrallarge5::mixed_bf16_prefill(m, bad));
+        }
     }
 }
 

@@ -401,6 +401,14 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
             }
         }
     }
+    const char* mixed_turn = std::getenv("RADIANCE_NEMO_MIXED_TURN");
+    nemo_mixed_turn_ = mixed_turn && std::strcmp(mixed_turn, "1") == 0 &&
+        prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "mistrallarge5" &&
+        prog.meta.n_embd == 3072 && prog.meta.n_vocab == 262144 &&
+        cfg.prefill_interleave == 1 && cfg.prefill_span == 1 && cfg.busy_prefill_chunk == 0 &&
+        cfg_.mixed_step_target_ms == 0 && cfg.long_prefill_token_threshold == 0;
+    if (nemo_mixed_turn_)
+        RAD_INFO("scheduler: Nano counts a mixed step serving every short decoder as one decode turn");
     if (cfg_.mixed_step_target_ms > 0) {
         const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
         /* A mixed step never receives a span's wide lone-prefill budget. Validate the same
@@ -466,6 +474,27 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     serial_shared_    = cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_SERIAL &&
                         prog.drafter_shared_kv;
     serial_rot_shift_ = serial_shared_ ? prog.drafter_pos_offset : 0;
+    /* Native Nano only, with the plain, serial two-round head. Window control,
+     * coupled sampling and history-based alternatives retain their own policies. */
+    nemo_mtp1_from_ = 0;
+    if (prog.meta.arch_id && std::string_view(prog.meta.arch_id) == "mistrallarge5" &&
+        prog.meta.n_embd == 3072 && prog.meta.n_vocab == 262144 &&
+        prog.drafter.kind == RAD_DRAFT_SERIAL && prog.drafter_name == "mtp" &&
+        prog.drafter.depth == 2 && !serial_shared_ && cfg.n_spec == 2 &&
+        cfg.draft_window == DraftWindow::Fixed && !cfg.draft_depth_adaptive &&
+        !cfg.draft_coupling && !cfg.draft_suffix && !cfg.draft_hybrid && !cfg.spec_ngram) {
+        if (const char* v = std::getenv("RADIANCE_NEMO_MTP1_FROM"); v && *v) {
+            const char* end = v + std::strlen(v);
+            const auto result = std::from_chars(v, end, nemo_mtp1_from_);
+            if (result.ec != std::errc{} || result.ptr != end || nemo_mtp1_from_ < 0) {
+                RAD_ERR("RADIANCE_NEMO_MTP1_FROM must be a nonnegative integer (0 disables)");
+                return RAD_E_INVAL;
+            }
+            if (nemo_mtp1_from_ > 0)
+                RAD_INFO("scheduler: Nano MTP2 uses one draft from %d eligible rows",
+                         nemo_mtp1_from_);
+        }
+    }
     if (serial_shared_)
         RAD_INFO("serial drafter: reads the trunk's cache and keeps none -- no history pass, one "
                  "row a drafting sequence, every round at the committed position%s",
@@ -4494,6 +4523,10 @@ const RadBatch* Scheduler::step(int* status) {
         }
         if (any_pf) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
+        if (nemo_mixed_turn_ && interleave_left_ == 1 && plan_.phase == RAD_PHASE_MIXED &&
+            !isolated && !stream_uncovered && !short_turn && !hold_prefill && !hold_decode &&
+            !preempted_here && !overdue && !held_decode_ && !held_prefill_ && mixed_served_decoders())
+            interleave_left_ = 0;
         // Even with interleave off or auto rounding to zero, give held decoders the
         // next turn. Maintain separate steps when a history exceeds the GPU ring.
         if ((isolated && any_decoding) || (nemo_split_target_ && any_pf && held_decode_ > 0))
@@ -4507,6 +4540,37 @@ const RadBatch* Scheduler::step(int* status) {
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
     open_phase_.store(plan_.phase, std::memory_order_release);
     return b;
+}
+
+/* Called under the step lock after the batch is built. held_decode_ counts
+ * deliberate holds only. A full batch can also leave a decoder at the tail
+ * of running_ without a row, so verify membership in the final sorted plan. */
+bool Scheduler::mixed_served_decoders() const {
+    if (next_open_ || tree_ || enc_active_ || !enc_want_.empty() || !plan_.n_seq_decode)
+        return false;
+    int64_t served = 0;
+    for (const int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.running || !s.req || s.req->state != ReqState::Running || s.exporting ||
+            s.export_busy() || s.reap_pending || s.pending_free || s.entry_next >= 0)
+            return false;
+        const Request& r = *s.req;
+        const int64_t end = s.seq_len();
+        if (long_budget_.is_long(r) || end >= 32768 || r.media || r.embed || r.score ||
+            r.token_scores || r.parcel_out)
+            return false;
+        if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < end) {
+            if (!r.output.empty()) return false;  // replaying an interrupted generation
+            continue;
+        }
+        if (r.n_computed + 1 != end || s.entry < 0 || s.entry >= plan_.n_seq_decode)
+            return false;
+        const StepEntry& e = plan_.e[(size_t)s.entry];
+        if (e.slot != slot || e.seq != r.id || e.is_prefill || !e.produces_token)
+            return false;
+        ++served;
+    }
+    return served == plan_.n_seq_decode;
 }
 
 /* ------------------------------------------------------------------ media */
@@ -5903,6 +5967,13 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
 
         if (can_draft) emit_draft_row(out[n_draft_rows++], m.seq, m.slot, m.card);
     }
+    /* Only shorten the chain we are about to issue. Count actual proposal rows,
+     * after eligibility and the ordinary two-round lookahead reservation. A held
+     * request or a history-only row cannot tip the decision. Round one rides the
+     * history pass. The driver binds its completed count to both expect_draft and
+     * set_draft, so a change of load never resizes an already-issued verify. */
+    if (nemo_mtp1_from_ > 0 && n_draft_rows >= nemo_mtp1_from_ && *rounds == 2)
+        *rounds = 1;
     return n_draft_rows;
 }
 

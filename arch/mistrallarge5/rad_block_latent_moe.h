@@ -1028,7 +1028,7 @@ struct NemoChonkMoe {
     /* Mode 2: project shared beside the router, then reduce shared beside both
      * routed GEMMs. All ranks issue router gathers -> shared AR -> latent AR on
      * lane 0, even when a rank could not create its second stream. */
-    bool step_shared_ar_prefill(RadCtx* c, int64_t T, bool parallel) const {
+    bool step_shared_ar_prefill(RadCtx* c, int64_t T, bool parallel, bool* used) const {
         parallel = parallel && rad_lane(c, 1) == RAD_OK;
         step_shared(c, T);
         if (parallel && rad_lane(c, 0) != RAD_OK) {
@@ -1067,6 +1067,7 @@ struct NemoChonkMoe {
             rad_step_fail(c, "mistrallarge5: BF16 routed expert join failed");
             return false;
         }
+        if (used) *used = f.parallel;
         moe.issue_ar(c, 0, T, false);
         moe.route_report(c);
         step_routed_ar_norm(c, T);
@@ -1077,7 +1078,9 @@ struct NemoChonkMoe {
     /* The caller forked lane 1 before issuing the mixer junction on lane 0. Keep
      * full-height kernels. The two joins in the middle form a barrier: lane 0
      * acquires the projected latent and lane 1 the post-mixer activation. */
-    bool step_bf16_prefill(RadCtx* c, const RadBatch* batch, int mode, bool forked) const {
+    bool step_bf16_prefill(RadCtx* c, const RadBatch* batch, int mode, bool forked,
+                           bool* used = nullptr) const {
+        if (used) *used = false;
         const int64_t T = batch->n_tok;
         /* Only the common batch size can select the reduction order at runtime.
          * Multiple passes leave every router and both reductions in mode 1. */
@@ -1094,7 +1097,7 @@ struct NemoChonkMoe {
             rad_step_fail(c, "mistrallarge5: BF16 shortcut projection join failed");
             return false;
         }
-        if (overlap_ar) return step_shared_ar_prefill(c, T, parallel);
+        if (overlap_ar) return step_shared_ar_prefill(c, T, parallel, used);
         moe.step(c, batch);
         step_routed_ar_norm(c, T);
         step_routed_finish(c, T);

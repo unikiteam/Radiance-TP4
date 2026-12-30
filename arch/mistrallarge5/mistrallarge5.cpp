@@ -478,6 +478,8 @@ struct Model {
     bool    trunk_i8 = false;
     bool    dual_lane = false;
     int     bf16_mode = 0;
+    bool    mixed_overlap = false;
+    bool    mixed_overlap_logged = false;
     bool    lane1_overlap = false;
     bool    weight_pf = false;
     bool    fin_active = false;
@@ -1570,6 +1572,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             w.sff.x, w.sout})
             if (buf) RAD_ARCH_TRY(rad_buf_concurrent(b, buf));
         if (m.bf16_mode == 2) {
+            const char* mixed = std::getenv("RADIANCE_NEMO_MIXED_OVERLAP");
+            m.mixed_overlap = mixed && !std::strcmp(mixed, "1");
             /* The scatter stays on lane 0. Both expert GEMMs, activation and the
              * gather can run on lane 1, for every distinct local expert width. */
             for (rad_buf buf : {w.moe.ew, w.moe.sorted, w.moe.inv, w.moe.eoff, w.moe.edn})
@@ -1741,6 +1745,24 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     }
 }
 
+/* The scheduler places decode queries first, then one or more prompt chunks.
+ * GDP alone splits those rows into recurrent and chunked work. The shortcut
+ * MoE already takes the complete T-row batch, including any ragged end after
+ * quantum rounding. Preserve T, offsets, verification and the original bands.
+ * Every rank must choose the same reduction order. Use only declared settings
+ * and the common step geometry, never a rank-local kernel, pointer value or
+ * lane availability to decide whether to request mode 2. */
+static bool mixed_bf16_prefill(const Model& m, const RadBatch& b) {
+    if (!m.mixed_overlap || m.bf16_mode != 2 || b.phase != RAD_PHASE_MIXED ||
+        b.draft_pass || b.enc || b.ckpt_cut || b.lora_slot || b.control_vector ||
+        b.n_mm_rows || b.mm_cu || b.n_bidi || b.vl_mask || b.spec_parent) return false;
+    const int64_t D = b.n_seq_decode, DT = b.n_tok_decode;
+    return D > 0 && D < b.n_seq && b.n_seq <= m.g.max_seqs &&
+           b.n_spec >= 0 && b.n_spec <= 4 && b.n_spec <= m.g.max_spec &&
+           DT >= D && DT <= D * (1 + b.n_spec) &&
+           b.n_tok >= DT + 2048 && b.n_tok <= NemoChonkMoe::pass_rows(m.g, m.moe_cfg);
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
@@ -1773,6 +1795,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool pure_prefill = batch->phase == RAD_PHASE_PREFILL && T >= 2048 && T % 16 == 0 &&
         !batch->n_tok_decode && !batch->n_seq_decode && !batch->n_spec && !batch->ckpt_cut &&
         !batch->lora_slot && !batch->control_vector && !batch->n_mm_rows && !batch->vl_mask;
+    const bool mixed_prefill = mixed_bf16_prefill(m, *batch);
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const bool ov = m.lane1_overlap && l.bl.ffn == 'E' && T <= 128;
@@ -1802,12 +1825,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                         : l.op_pf_router,
                                 l.moe.moe.glm_router.projection, T);
-            if (bf16_mode && l.bf16_prefill && pure_prefill && !l.ffn_junc.takes_arw(T)) {
+            if (bf16_mode && l.bf16_prefill && (pure_prefill || mixed_prefill) &&
+                !l.ffn_junc.takes_arw(T)) {
                 const bool forked = rad_lane_join(c, 0, 1) == RAD_OK;
                 /* Fork BEFORE the junction: lane 1 can project the pre-mixer shortcut while
                  * lane 0 reduces the mixer and writes the shared expert's input. */
                 l.ffn_junc.step(c, T);
-                if (!l.moe.step_bf16_prefill(c, batch, bf16_mode, forked)) return;
+                bool used = false;
+                if (!l.moe.step_bf16_prefill(c, batch, bf16_mode, forked, &used)) return;
+                if (mixed_prefill && used && !m.mixed_overlap_logged) {
+                    m.mixed_overlap_logged = true;
+                    std::fprintf(stderr, "mistrallarge5: mixed BF16 overlap active on rank %d "
+                                 "(%lld prefill rows, %lld decode rows, %d drafts)\n",
+                                 (int)m.g.rank, (long long)(T - batch->n_tok_decode),
+                                 (long long)batch->n_tok_decode, batch->n_spec);
+                }
             } else if (!ov && l.bl.ffn == 'E' && m.dual_lane && T > 64 && l.ffn_junc.op_arw && l.moe.can_overlap()) {
                 /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
                  * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and

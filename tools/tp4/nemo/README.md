@@ -41,10 +41,10 @@ Use a fresh output directory to avoid mixing experiments from different builds.
 | m2s | Suffix selector with up to four history rows |
 | m2v, m4v | Coupled traversal over a 49,152-row shortlist at fixed depth |
 | m4va | m4v with adaptive depth and load-aware decisions from two drafting requests |
-| m4vas | m4va with the suffix selector |
+| m2vs, m4vas | m2v or m4va with the suffix selector |
 | m4va32, m4va64 | m4va with 32,768 and 65,536 shortlist rows |
 
-`--experimental` adds six individual MTP2 trials and a combined profile.
+`--experimental` adds the following MTP2 trials. Each row inherits the defaults unless a parent profile is named.
 
 | Trial | Switch |
 | --- | --- |
@@ -55,6 +55,15 @@ Use a fresh output directory to avoid mixing experiments from different builds.
 | m2-balanced-rows | `RADIANCE_NEMO_BALANCED_ROWS=1` |
 | m2-mixed-200 | `RADIANCE_NEMO_MIXED_MS=200` |
 | m2-stream-keys | `RADIANCE_NEMO_STREAM_KEYS=1` |
+| m2-mixed | m2-shared-ar-keys plus `RADIANCE_NEMO_MIXED_OVERLAP=1` |
+| m2-busy | m2-mixed plus `RADIANCE_NEMO_MTP1_FROM=8` |
+| m2-busy-turn | m2-busy plus `RADIANCE_NEMO_MIXED_TURN=1` |
+| m2-keys-32k | m2-shared-ar-keys plus `RADIANCE_NEMO_STREAM_KEYS_32K=1` |
+| m2-keys-wide | m2-shared-ar-keys plus `RADIANCE_NEMO_STREAM_KEYS_WIDE=1` |
+
+For the shortlist plus suffix trial, use the generated `m2vs/serve.yaml` and
+`m2-mixed/runtime.env` together with the read-only draft vocabulary. Coupled
+verification can change generated text at a fixed seed.
 
 ## Compare draft settings
 
@@ -101,11 +110,56 @@ keeps its own rank order and rounding. A chunk requiring multiple routing passes
 mode 1. The setting is process-wide. Set it consistently across all four ranks.
 
 Both modes require the native 3,072-wide BF16 trunk with 768-wide latent projections,
-MXFP4 experts, exact TP4 and a pure text prefill of at least 2,048 rows in multiples of 16.
-Mixed batches, internal checkpoint cuts, adapters, media, steering and drafts use the
-existing path. Mode 1 falls back during calibration, weight prefetch and DFlash.
+MXFP4 experts and exact TP4. By default the overlap requires a pure text prefill of
+at least 2,048 rows in multiples of 16. Internal checkpoint cuts, adapters, media,
+steering and draft passes stay on the existing path. Mode 1 falls back during calibration, weight prefetch and DFlash.
 Mode 2 rejects incompatible configurations at initialization, including file-tier
 experts and protected experts on any rank, because all ranks must agree on reduction order.
+
+### Serving short bursts
+
+The three profiles below keep the MTP2 model, full target vocabulary and all memory
+and admission limits. These switches default to off. The two scheduler switches
+identify Nano by architecture, hidden width (3,072) and vocabulary size (262,144).
+They apply to matching deployments regardless of TP size or weight precision.
+The measured configuration uses TP4 and a native BF16 trunk.
+
+- **m2-mixed** also uses mode 2 on mixed text batches that contain at least 2,048
+  prompt tokens and fit a single routing pass. It leaves the decode rows in front
+  and overlaps the shared reduction with expert computation on the complete batch.
+- **m2-busy** keeps two proposals for small groups. When at least eight requests
+  can actually draft, each issues one proposal. A change in the number of requests
+  never truncates an existing verification. The threshold counts eligible sequences. Set it to zero to disable. The option only applies to the Nano
+  fixed serial MTP2 setup without coupling, suffixes, n-grams or adaptive depth.
+- **m2-busy-turn** counts a mixed step as the scheduled generation turn when every
+  running decoder already has a token-producing row. It requires interleave 1,
+  busy chunking off, ordinary single chunks and no mixed latency target. A skipped
+  decoder, long history, spill, media or interrupted prefill retains normal scheduling.
+  Test gaps between tokens as well as time to first token. Faster admissions can
+  mean fewer output tokens for the earliest arrivals during a burst.
+
+#### Measured on four R9700s
+
+Each short burst used 16 independent 8,193-token prompts. The first comparison
+matched the production control's inputs and 512-token generation length.
+The repeat used fresh prompts and 768 output tokens. Rates count input through
+the last first token and output while every stream was decoding. Both are in tokens/s.
+
+| Profile | Prefill | Joint decode | Last first token | Longest pause |
+| --- | ---: | ---: | ---: | ---: |
+| `m2-shared-ar-keys` on b011369a | 9,797 | 879 | 13.38 s | 390 ms |
+| `m2-mixed` | 10,292 | 845 | 12.74 s | 362 ms |
+| `m2-busy` | 10,401 | 992 | 12.60 s | 362 ms |
+| `m2-busy-turn` | 10,994 | 997 | 11.92 s | 373 ms |
+| `m2-busy-turn` repeat | 10,932 | 1,024 | 11.99 s | 375 ms |
+
+The matched burst finished in 19.91 s, down from 21.88 s. A single 252k prompt
+measured 10,910 prefill and 144.3 decode, versus 10,942 and 146.9 for b011369a.
+In a separate two-wave run of eight then sixteen 252k clients, joint decode
+was 454 and 764 tokens/s. The [earlier long run](../../../docs/tp4/interactive-213.md#concurrent-long-histories)
+predated b011369a and measured 468 and 729. Keep these profiles opt-in and test
+the threshold on the intended mix of histories. The separate seventeenth
+reservation waited and completed successfully on its original connection.
 
 ### Long-history scoring
 
@@ -119,7 +173,13 @@ on the cost of the new gathers, merges and copies.
 | m2-mtp-rows | Pruned MTP history, at least eight proposal rows | Split proposals by sequence across TP4. Each rank uses the separate core and index table pitches. Gather selections before resolving the cache. |
 | m2-balanced-rows | Exactly 8 or 24 sharded decode rows | Assign 2 or 6 rows per rank in place of padded groups of 4 or 8. Only the length vector needs padding. Compact it before KV lookup. |
 
-The last two options depend on `RADIANCE_NEMO_DECODE_ROWS=1`. Combining them
+Two separate crossover experiments keep the same merge and 16-row limit.
+`m2-keys-32k` lowers the rounded-width threshold from 65,536 to 32,768.
+`m2-keys-wide` extends the sequence limit from three to five. Both require
+`RADIANCE_NEMO_STREAM_KEYS=1`. Recheck output on your workload before enabling
+the wider path. Concurrent greedy streams can differ across runs.
+
+The last two row-sharding options in the table depend on `RADIANCE_NEMO_DECODE_ROWS=1`. Combining them
 also balances eight-row pruned MTP history. An eight-client MTP2 verify can occupy
 24 rows, depending on actual draft depth. The quarter-key merge assumes that every
 causal index entry has a corresponding host block. Eviction from the GPU ring leaves

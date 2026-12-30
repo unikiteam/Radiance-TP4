@@ -59,6 +59,17 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected baseline"):
             p.main(self.args + ["--base", str(bad)])
 
+    def test_busy_profiles_keep_history_limits_and_fixed_mtp2(self):
+        p.main(self.args + ["--experimental"])
+        control = (self.out / "m2-shared-ar-keys" / "runtime.env").read_text().splitlines()
+        extra = []
+        for name, flag in [("m2-mixed", "RADIANCE_NEMO_MIXED_OVERLAP=1"),
+                           ("m2-busy", "RADIANCE_NEMO_MTP1_FROM=8"),
+                           ("m2-busy-turn", "RADIANCE_NEMO_MIXED_TURN=1")]:
+            extra.append(flag)
+            self.assertEqual((self.out / name / "runtime.env").read_text().splitlines(), control + extra)
+            self.assertEqual((self.out / name / "serve.yaml").read_bytes(), p.BASE.read_bytes())
+
     def test_prefix_trials_measure_the_same_workload(self):
         p.main(self.args + ["--prefix"])
         p.main(self.args + ["--prefix", "--check"])

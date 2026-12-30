@@ -689,7 +689,15 @@ struct Tp4Options {
     const char* stream_keys = "RADIANCE_NEMO_STREAM_KEYS";
     bool had_stream_keys = std::getenv(stream_keys);
     std::string old_stream_keys = had_stream_keys ? std::getenv(stream_keys) : "";
+    const char* wide = "RADIANCE_NEMO_STREAM_KEYS_WIDE";
+    bool had_wide = std::getenv(wide);
+    std::string old_wide = had_wide ? std::getenv(wide) : "";
+    const char* medium = "RADIANCE_NEMO_STREAM_KEYS_32K";
+    bool had_medium = std::getenv(medium);
+    std::string old_medium = had_medium ? std::getenv(medium) : "";
     Tp4Options(bool stripe, bool share, bool split = false) {
+        unsetenv(wide);
+        unsetenv(medium);
         unsetenv(stream_keys);
         unsetenv(balanced);
         unsetenv(mtp_rows);
@@ -700,6 +708,10 @@ struct Tp4Options {
         setenv(mirror, share ? "1" : "0", 1);
     }
     ~Tp4Options() {
+        if (had_medium) setenv(medium, old_medium.c_str(), 1);
+        else unsetenv(medium);
+        if (had_wide) setenv(wide, old_wide.c_str(), 1);
+        else unsetenv(wide);
         if (had_stream_keys) setenv(stream_keys, old_stream_keys.c_str(), 1);
         else unsetenv(stream_keys);
         if (had_balanced) setenv(balanced, old_balanced.c_str(), 1);
@@ -1228,6 +1240,96 @@ TEST(nemo_tp4_stream_keys_gathers_small_queries_and_merges_before_resolving) {
                     CHECK_EQ(gathers, split ? 1 : 0);
                     CHECK_EQ(resolves, 1);
                 }
+            }
+        }
+    }
+}
+
+TEST(nemo_tp4_stream_keys_crossovers_keep_verify_and_draft_limits_independent) {
+    struct Case { int seqs, width, cols; bool history, prefill, wide, medium, eligible; };
+    const Case trials[] = {
+        // A 32k table has 8192 candidate keys per rank. Check both boundaries and alignment.
+        {1, 3, 32704, false, false, false, true, false},
+        {1, 3, 32768, false, false, false, true, true},
+        {3, 5, 32784, false, false, false, true, false},
+        {3, 5, 65472, false, false, false, true, true},
+        {4, 3, 32768, false, false, true, true, true},
+        {4, 3, 65536, false, false, true, false, true},
+        {4, 3, 252032, false, false, true, false, true},
+        {5, 3, 252032, false, false, true, false, true},
+        {5, 3, 252048, false, false, true, false, false},
+        {6, 1, 252032, false, false, true, false, false},
+        // 4 x MTP3 fits exactly, 5 x MTP3 and 4 x MTP4 only fit the pruned draft pass.
+        {4, 4, 252032, false, false, true, false, true},
+        {5, 4, 252032, false, false, true, false, false},
+        {5, 4, 252032, true, false, true, false, true},
+        {4, 5, 252032, false, false, true, false, false},
+        {4, 5, 252032, true, false, true, false, true},
+        {5, 3, 252032, false, true, true, false, false}
+    };
+    for (int rank = 0; rank < 4; ++rank) {
+        Tp4Options options(false, true);
+        setenv(options.decode, "1", 1);
+        Geom g = sdsa_geom(false, 4, rank, 4096, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.prune_history = true;
+        for (int flags : {0, 1, 2, 3, 4}) {
+            const bool enabled = flags != 4, wide = flags == 4 || (flags & 1), medium = flags >= 2;
+            setenv(options.stream_keys, enabled ? "1" : "0", 1);
+            setenv(options.wide, wide ? "1" : "0", 1);
+            setenv(options.medium, medium ? "1" : "0", 1);
+            auto x = build(g, false, cfg);
+            REQUIRE(x);
+            StreamRig rig;
+            rig.size_for(find_op(x->b, "kv_resolve"), 13);
+            auto& block = x->blk[0];
+            for (const auto& trial : trials) {
+                const int S = trial.seqs, T = S * trial.width;
+                auto k = kit(x->b, {}, std::vector<int>(S, trial.width), trial.cols - trial.width);
+                std::vector<std::vector<int32_t>> tables;
+                set_group_pitches(*x, k.get(), tables);
+                k->kv[x->caches.core - 1].stream = &rig.st;
+                RadCtx c;
+                c.b = &x->b;
+                c.batch = &k->b;
+                x->in.issue(&c, T);
+                if (!trial.prefill) k->b.phase = RAD_PHASE_DECODE;
+                if (trial.history) {
+                    k->b.draft_out_ids = k->dout.data();
+                    k->b.n_draft_out = S;
+                    k->b.draft_pass = -1;
+                    REQUIRE(block.can_prune_history(&k->b));
+                    block.step_history_pruned(&c, &k->b);
+                } else {
+                    block.step(&c, &k->b);
+                }
+                CHECK(c.step_fail.empty());
+                CHECK_LINT(x->b, &c);
+                check_schemas(x->b, c);
+                const bool split = enabled && trial.eligible && (!trial.wide || wide) &&
+                                   (!trial.medium || medium);
+                const int rows = trial.history ? S : T;
+                int merges = 0, selected = 0, resolved = 0;
+                for (const auto& issue : c.issues) {
+                    if (issue.op == block.op_merge) {
+                        CHECK_EQ(issue.n, rows);
+                        CHECK_EQ(issue.opd[0].rows, 4 * rows);
+                        CHECK_EQ(issue.opd[1].rows, S);
+                        CHECK_EQ(issue.opd[1].cols, trial.cols);
+                        ++merges;
+                    } else if (issue.op == block.op_select) {
+                        ++selected;
+                    } else if (issue.op == block.op_resolve) {
+                        CHECK_EQ(merges, split ? 1 : 0);
+                        CHECK_EQ(selected, split ? 0 : 1);
+                        CHECK_EQ(issue.opd[0].rows, rows);
+                        ++resolved;
+                    }
+                }
+                CHECK_EQ(resolved, 1);
             }
         }
     }

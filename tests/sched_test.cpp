@@ -14288,3 +14288,240 @@ TEST(nemo_tail_min_is_opt_in_and_does_not_replace_other_policies) {
     CHECK_EQ(f.sch.tail_checkpoint(1031), -1);
     CHECK_EQ(f.sch.tail_checkpoint(4096 + 1031), 5120);
 }
+
+TEST(nemo_mtp1_from_requires_a_plain_serial_nano_head) {
+    for (const char* value : {"-1", "8x", "999999999999999999"}) {
+        BudgetSetting setting("RADIANCE_NEMO_MTP1_FROM", value);
+        Fixture f;
+        nano_fixed_mtp2(f);
+        CHECK_EQ(f.start(), RAD_E_INVAL);
+    }
+    for (int other = 0; other < 7; ++other) {
+        BudgetSetting setting("RADIANCE_NEMO_MTP1_FROM", other == 0 ? "0" : "1");
+        Fixture f;
+        nano_fixed_mtp2(f);
+        if (other == 1) f.prog.meta.arch_id = "deepseek41";
+        if (other == 2) f.prog.meta.n_embd = 4096;
+        if (other == 3) f.prog.drafter_name = "another";
+        if (other == 4) f.prog.drafter.depth = f.cfg.n_spec = 3;
+        if (other == 5) f.cfg.draft_coupling = true;
+        if (other == 6) f.prog.meta.n_vocab = 65536;
+        REQUIRE_OK(f.start());
+        REQUIRE(f.submit(32));
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::SerialRow rows[1];
+        int rounds = f.cfg.n_spec;
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 1), 1);
+        CHECK_EQ(rounds, f.cfg.n_spec);
+        f.sch.serial_end(0);
+    }
+}
+
+TEST(nemo_mtp1_from_keeps_inflight_proposals_and_returns_to_two_rounds) {
+    BudgetSetting setting("RADIANCE_NEMO_MTP1_FROM", "8");
+    Fixture f;
+    nano_fixed_mtp2(f);
+    REQUIRE_OK(f.start());
+    BudgetSetting after_init("RADIANCE_NEMO_MTP1_FROM", "0");
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < 7; ++i) ids.push_back(f.submit(32));
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::SerialRow rows[8];
+    int rounds = 2;
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 8), 7);
+    CHECK_EQ(rounds, 2);
+    REQUIRE(f.sch.serial_batch(0, 1) != nullptr);
+    REQUIRE(f.sch.serial_batch(2, 1) != nullptr);
+    /* An arrival makes the next plan wait for admission. The published drafts
+     * were generated under the old load, and must still be verified whole. */
+    const uint64_t eighth = f.submit(32, 1);
+    REQUIRE(eighth);
+    for (auto id : ids) f.sch.expect_draft(id, rounds);
+    CHECK(f.sch.step_next() == nullptr);
+    f.commit_plain(11);
+    f.sch.serial_end(rounds);
+    for (auto id : ids) CHECK_OK(f.set_draft(id, {21, 22}));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)8);
+    for (const auto& e : f.sch.plan().e) CHECK_EQ(e.n_spec, e.seq == eighth ? 0 : 2);
+    rounds = 2;
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 8), 8);
+    CHECK_EQ(rounds, 1);
+    const auto* hist = f.sch.serial_batch(0, 2);
+    REQUIRE(hist != nullptr);
+    CHECK_EQ(hist->n_draft_out, 8);
+    CHECK_EQ(hist->n_tok, 7 * 3 + 32);
+    CHECK_OK(f.commit(12, 0, [](const StepEntry& e) { return e.n_spec; }));
+    f.sch.serial_end(rounds);
+    CHECK(f.sch.find(eighth)->state == ReqState::Finished);
+    for (auto id : ids) {
+        CHECK(f.sch.find(id)->output == std::vector<int32_t>({11, 21, 22, 12}));
+        CHECK_OK(f.set_draft(id, {31}));
+    }
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)7);
+    for (const auto& e : f.sch.plan().e) CHECK_EQ(e.n_spec, 1);
+    rounds = 2;
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 8), 7);
+    CHECK_EQ(rounds, 2);
+    REQUIRE(f.sch.serial_batch(0, 3) != nullptr);
+    REQUIRE(f.sch.serial_batch(2, 3) != nullptr);
+    f.commit_plain(13);  // reject the outstanding single draft
+    f.sch.serial_end(rounds);
+    for (auto id : ids) CHECK_OK(f.set_draft(id, {41, 42}));
+    REQUIRE(f.sch.step() != nullptr);
+    for (const auto& e : f.sch.plan().e) CHECK_EQ(e.n_spec, 2);
+}
+
+TEST(nemo_mtp1_from_counts_only_eligible_rows) {
+    BudgetSetting setting("RADIANCE_NEMO_MTP1_FROM", "8");
+    Fixture f;
+    nano_fixed_mtp2(f);
+    REQUIRE_OK(f.start());
+    for (int i = 0; i < 7; ++i) REQUIRE(f.submit(32));
+    auto constrained = f.request(32, 64);
+    constrained->may_speculate = false;
+    REQUIRE(f.add(std::move(constrained)));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)8);
+    int rounds = 2;
+    Scheduler::SerialRow rows[8];
+    CHECK_EQ(f.sch.serial_begin(&rounds, rows, 8), 7);
+    CHECK_EQ(rounds, 2);
+    const auto* hist = f.sch.serial_batch(0, 1);
+    REQUIRE(hist != nullptr);
+    CHECK_EQ(hist->n_tok, 8 * 32);
+    CHECK_EQ(hist->n_draft_out, 7);
+    const auto* second = f.sch.serial_batch(2, 1);
+    REQUIRE(second != nullptr);
+    CHECK_EQ(second->n_tok, 7);
+    f.sch.serial_end(2);
+}
+
+TEST(nemo_mtp1_from_issued_ahead_uses_the_completed_round_count) {
+    BudgetSetting setting("RADIANCE_NEMO_MTP1_FROM", "8");
+    Fixture f;
+    nano_fixed_mtp2(f);
+    REQUIRE_OK(f.start());
+    for (int i = 0; i < 8; ++i) {
+        auto r = f.request(32, 0);
+        r->speculation_fixed = true;
+        REQUIRE(f.add(std::move(r)));
+    }
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::SerialRow rows[8];
+    int rounds = 2;
+    REQUIRE_EQ(f.sch.serial_begin(&rounds, rows, 8), 8);
+    REQUIRE_EQ(rounds, 1);
+    REQUIRE(f.sch.serial_batch(0, 1) != nullptr);
+    for (const auto& row : rows) f.sch.expect_draft(row.seq, rounds);
+    const auto* next = f.sch.step_next();
+    REQUIRE(next != nullptr);
+    CHECK_EQ(next->n_tok, 16);
+    for (int i = 0; i < 8; ++i) CHECK_EQ(next->q_lens[i], 2);
+    f.commit_plain(11);
+    f.sch.serial_end(rounds);
+    CHECK_EQ(f.set_draft(rows[0].seq, {21, 22}), RAD_E_STATE);
+    for (const auto& row : rows) CHECK_OK(f.set_draft(row.seq, {21}));
+    f.sch.promote_next();
+    for (const auto& e : f.sch.plan().e) CHECK_EQ(e.n_spec, 1);
+}
+
+TEST(nemo_mixed_turn_requires_explicit_regular_nano_interleave) {
+    for (int other = 0; other < 8; ++other) {
+        BudgetSetting setting("RADIANCE_NEMO_MIXED_TURN",
+                              other == 1 ? "0" : other == 2 ? "1x" : "1");
+        BudgetSetting target("RADIANCE_NEMO_MIXED_MS", other == 7 ? "200" : "0");
+        Fixture f;
+        nano_fixed_mtp2(f);
+        f.cfg.prefill_interleave = other == 5 ? 2 : 1;
+        f.cfg.busy_prefill_chunk = other == 6 ? 128 : 0;
+        if (other == 3) f.prog.meta.arch_id = "deepseek41";
+        if (other == 4) f.prog.meta.n_embd = 4096;
+        REQUIRE_OK(f.start());
+        BudgetSetting later("RADIANCE_NEMO_MIXED_TURN", other ? "1" : "0");
+        const auto a = f.submit(32, 12), b = f.submit(64, 12);
+        REQUIRE(a && b);
+        f.step_commit();
+        const auto p = f.submit(2000, 4);
+        REQUIRE(p);
+        for (int i = 0; i < 2; ++i) {
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_EQ(f.sch.plan().phase, i == 1 && other ? RAD_PHASE_DECODE : RAD_PHASE_MIXED);
+            CHECK_EQ(f.sch.plan().n_seq_decode, 2);
+            f.commit_plain();
+            for (auto id : {a, b}) CHECK_EQ(f.sch.find(id)->output.size(), (size_t)i + 2);
+        }
+        for (int i = 0; i < 64 && f.sch.step(); ++i) f.commit_plain();
+        for (auto id : {a, b, p}) CHECK(f.sch.find(id)->state == ReqState::Finished);
+    }
+}
+
+TEST(nemo_mixed_turn_preserves_a_turn_for_a_decoder_outside_the_batch) {
+    BudgetSetting setting("RADIANCE_NEMO_MIXED_TURN", "1");
+    Fixture f(4096, 64, 259);
+    nano_fixed_mtp2(f);
+    f.cfg.prefix_cache = true;
+    f.cfg.busy_prefill_chunk = 0;
+    f.cfg.prefill_interleave = 1;
+    REQUIRE_OK(f.start());
+    const auto a = f.submit(32, 32, 2), b = f.submit(32, 32, 0);
+    REQUIRE(a && b);
+    f.step_commit();
+    REQUIRE(f.submit(2000, 4, 1));
+    // Once admitted, the prompt is between the decoders in priority order.
+    // The first decoder's verification and a full 256-token chunk consume
+    // the whole budget even though both decoders fit before the drafts.
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+    REQUIRE_EQ(f.sch.plan().n_seq_decode, 2);
+    f.commit_plain(8);
+    REQUIRE_OK(f.set_draft(a, {21, 22}));
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+    REQUIRE_EQ(f.sch.plan().n_seq_decode, 1);
+    f.commit_plain(9);
+    const auto before = f.sch.find(b)->output.size();
+    REQUIRE_EQ(f.sch.find(a)->output.size(), before + 1);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+    CHECK_EQ(f.sch.plan().n_seq_decode, 2);
+    f.commit_plain();
+    CHECK_EQ(f.sch.find(b)->output.size(), before + 1);
+}
+
+TEST(nemo_mixed_turn_keeps_interleave_for_long_histories_and_stream_spills) {
+    BudgetSetting setting("RADIANCE_NEMO_MIXED_TURN", "1");
+    BudgetSetting limit("RADIANCE_LONG_TOKEN_BUDGET", "8192");
+    for (bool spill : {false, true}) {
+        // Both long in the non-spill case, so the existing short-request
+        // priority would not have forced an intervening decode on its own.
+        BudgetSetting threshold("RADIANCE_LONG_THRESHOLD", spill ? "4096" : "32");
+        alignas(16) uint8_t mirror[256]{};
+        alignas(16) int32_t dummy[16]{};
+        Fixture f;
+        nano_fixed_mtp2(f);
+        f.cfg.prefill_interleave = 1;
+        f.cfg.busy_prefill_chunk = 0;
+        if (spill) {
+            f.cfg.kv_streams = true;
+            add_stream_group(f);
+            f.kv.streams = true;
+            f.kv.stream.host = mirror;
+            f.kv.stream.res = f.kv.stream.slot_block = f.kv.stream.slot_state = f.kv.stream.ctl = dummy;
+            f.kv.stream.block_bytes = 64;
+            f.kv.stream.slots = 8;
+        }
+        REQUIRE_OK(f.start());
+        REQUIRE(f.submit(32, 32));
+        f.step_commit();
+        REQUIRE(f.submit(2000, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().phase, spill ? RAD_PHASE_PREFILL : RAD_PHASE_MIXED);
+        CHECK(f.sch.step_next() == nullptr);
+        f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+        f.commit_plain();
+    }
+}

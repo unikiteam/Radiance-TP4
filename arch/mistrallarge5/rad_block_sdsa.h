@@ -124,6 +124,7 @@ struct Sdsa {
         // Opt-in TP4 scratch. Keep each rank's pages, slots and heat maps independent.
         bool striped = false, shared = false, distributed = false, decode_rows = false;
         bool mtp_rows = false, balanced_rows = false, stream_keys = false;
+        bool stream_keys_wide = false, stream_keys_32k = false;
         rad_buf row_slots = 0, row_lengths = 0, row_cu = 0;
         rad_buf local_map = 0, local_len = 0, logical_bt = 0, pairs = 0, gathered = 0;
         rad_buf marker = 0, publication = 0;
@@ -248,6 +249,8 @@ struct Sdsa {
         /* A separate merge row makes opting in against an old kernel plugin fail
          * at declaration, before a one-token table can reach a 16-token merge. */
         w->stream_keys = enabled("RADIANCE_NEMO_STREAM_KEYS");
+        w->stream_keys_wide = w->stream_keys && enabled("RADIANCE_NEMO_STREAM_KEYS_WIDE");
+        w->stream_keys_32k = w->stream_keys && enabled("RADIANCE_NEMO_STREAM_KEYS_32K");
         if (w->stream_keys && (!w->shared || w->striped || w->distributed ||
             sc_rows < kDecodeRows || !rad_op_declared(b, "all_gather") ||
             !rad_op_declared(b, "nemo_tp4_key_candidates") ||
@@ -890,11 +893,17 @@ struct Sdsa {
     bool split_keys(int64_t rows, int64_t cols) const {
         return w.distributed && rows <= kDecodeRows && cols >= 65536 && cols % 64 == 0;
     }
-    /* Split the replicated index into equal quarters by 16-token pages. Only
-     * use this for thin batches: a large batch can shard by row more cheaply. */
+    /* Split the replicated index into equal quarters by 16-token pages. At
+     * MTP2, four or five clients mean 12 or 15 verify rows. The normal row
+     * path then scores up to four full rows per rank and can repeat work on
+     * the last rank. WIDE trades a larger candidate gather for shorter scans.
+     * Check actual rows independently: deeper verification can exceed the
+     * merge kernel's 16-row limit even if the draft pass still fits.
+     * 32K tests the crossover for shorter contexts independently of WIDE. */
     bool split_stream_keys(int64_t rows, int64_t seqs, int64_t cols) const {
-        return w.stream_keys && seqs >= 1 && seqs <= 3 && rows >= 1 && rows <= kDecodeRows &&
-               cols >= 65536 && cols % (4 * kKvBlock) == 0;
+        return w.stream_keys && seqs >= 1 && seqs <= (w.stream_keys_wide ? 5 : 3) &&
+               rows >= 1 && rows <= kDecodeRows && cols >= (w.stream_keys_32k ? 32768 : 65536) &&
+               cols % (4 * kKvBlock) == 0;
     }
     bool split_rows(int64_t rows, int64_t cols) const {
         return w.distributed && rows == kPrefillRows && cols >= 16384;

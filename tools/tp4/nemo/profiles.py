@@ -7,6 +7,8 @@ HERE = Path(__file__).resolve().parent
 BASE = HERE.parents[2] / "configs/concurrency/nemo-interactive.yaml"
 ENV = HERE / "nemo-interactive.env"
 SHARED_KEYS = ("RADIANCE_NEMO_BF16_PREFILL=2", "RADIANCE_NEMO_STREAM_KEYS=1")
+MIXED = SHARED_KEYS + ("RADIANCE_NEMO_MIXED_OVERLAP=1",)
+BUSY = MIXED + ("RADIANCE_NEMO_MTP1_FROM=8",)
 EXPERIMENTS = {
     "m2-stream-keys": ("RADIANCE_NEMO_STREAM_KEYS=1",),
     "m2-bf16-prefill": ("RADIANCE_NEMO_BF16_PREFILL=1",),
@@ -15,6 +17,11 @@ EXPERIMENTS = {
     "m2-balanced-rows": ("RADIANCE_NEMO_BALANCED_ROWS=1",),
     "m2-mixed-200": ("RADIANCE_NEMO_MIXED_MS=200",),
     "m2-shared-ar-keys": SHARED_KEYS,
+    "m2-mixed": MIXED,
+    "m2-busy": BUSY,
+    "m2-busy-turn": BUSY + ("RADIANCE_NEMO_MIXED_TURN=1",),
+    "m2-keys-32k": SHARED_KEYS + ("RADIANCE_NEMO_STREAM_KEYS_32K=1",),
+    "m2-keys-wide": SHARED_KEYS + ("RADIANCE_NEMO_STREAM_KEYS_WIDE=1",),
 }
 # Trace is also enabled on the control. It only measures matching tokens and
 # never authorizes reuse. All four keep the production compute path unchanged.

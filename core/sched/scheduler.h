@@ -911,6 +911,7 @@ private:
     /* A serial head with no cache of its own (rad_drafter_shared_kv). It owes no history, so
      * serial_begin gives it one row per drafting sequence and none otherwise, and its rounds stay
      * at the committed position (advance.h). False and 0 for every other drafter. */
+    int           nemo_mtp1_from_ = 0;  /* eligible serial draft rows, 0 keeps both rounds */
     bool          serial_shared_ = false;
     int32_t       serial_rot_shift_ = 0;
     /* A tree drafter (rad_drafter_tree): every trunk plan is StepPlan::spec_is_tree. */
@@ -1213,6 +1214,8 @@ private:
     int64_t interleave_left_ = 0;
     int64_t held_prefill_ = 0;
     int64_t held_decode_ = 0;
+    bool    nemo_mixed_turn_ = false;
+    bool    mixed_served_decoders() const;
     /* --prefill-interleave auto: the decode-only steps after a chunk (interleave_steps), sized by
      * the running means of a step that carried a chunk and of a decode step, in seconds, fed by
      * step_finished. */
